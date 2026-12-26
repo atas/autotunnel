@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,16 +36,14 @@ const jumpPodPollInterval = 1 * time.Second
 // Used for reaching VPC-internal services like RDS through a jump pod.
 type JumpHandler struct {
 	route      config.JumpRouteConfig
-	kubeconfig []string
 	clientset  kubernetes.Interface
 	restConfig *rest.Config
 	verbose    bool
 }
 
-func NewJumpHandler(route config.JumpRouteConfig, kubeconfig []string, clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) *JumpHandler {
+func NewJumpHandler(route config.JumpRouteConfig, clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) *JumpHandler {
 	return &JumpHandler{
 		route:      route,
-		kubeconfig: kubeconfig,
 		clientset:  clientset,
 		restConfig: restConfig,
 		verbose:    verbose,
@@ -115,9 +114,9 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 				stderrMsg := strings.TrimSpace(string(buf[:n]))
 				// Log connection errors non-verbose (these are important)
 				if isConnectionError(stderrMsg) {
-					log.Printf("[jump:%d] Connection error: %s", localPort, stderrMsg)
+					log.Printf("[jump:%d] Connection error: %q", localPort, stderrMsg)
 				} else if h.verbose {
-					log.Printf("[jump:%d] stderr: %s", localPort, stderrMsg)
+					log.Printf("[jump:%d] stderr: %q", localPort, stderrMsg)
 				}
 			}
 			if err != nil {
@@ -229,9 +228,7 @@ func (h *JumpHandler) discoverJumpPod(ctx context.Context) (podName string, cont
 		return h.route.Via.Pod, containerName, nil
 	}
 
-	svc, err := h.clientset.CoreV1().Services(h.route.Namespace).Get(
-		ctx, h.route.Via.Service, metav1.GetOptions{},
-	)
+	svc, err := k8sutil.GetService(ctx, h.clientset, h.route.Namespace, h.route.Via.Service)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to get service %s: %w", h.route.Via.Service, err)
 	}
@@ -253,12 +250,6 @@ func (h *JumpHandler) buildForwardCommand() (string, error) {
 		return "", fmt.Errorf("invalid target host %q: must be valid hostname or IP", host)
 	}
 
-	// Wrap IPv6 addresses in brackets for proper socat/nc syntax
-	// e.g., 2001:db8::1 becomes [2001:db8::1] to avoid ambiguity with port separator
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-		host = "[" + host + "]"
-	}
-
 	// prefer socat (handles binary better), use nc only if socat is not installed.
 	// Deciding up front means a failed socat ends the session instead of nc silently
 	// opening a new connection to the target, and exec leaves no shell in between.
@@ -266,7 +257,8 @@ func (h *JumpHandler) buildForwardCommand() (string, error) {
 	// keeps it open for all of -t. See connReadWriter.ReadFrom.
 	// stderr is captured for error logging (connection refused, etc.)
 	graceSeconds := int(jumpCloseGrace / time.Second)
-	socatTarget := fmt.Sprintf("TCP:%s:%d", host, port)
+	// Only socat needs brackets around an IPv6 address. nc takes the port separately and rejects them.
+	socatTarget := "TCP:" + net.JoinHostPort(host, strconv.Itoa(port))
 	return fmt.Sprintf("if command -v socat >/dev/null 2>&1; then exec socat -t %d 'STDIN!!STDOUT,shut-close' %s; else exec nc %s %d; fi",
 		graceSeconds, shellQuote(socatTarget), shellQuote(host), port), nil
 }
@@ -366,11 +358,18 @@ func (h *JumpHandler) buildJumpPodSpec() *corev1.Pod {
 			},
 		},
 		Spec: corev1.PodSpec{
+			// Nothing in the pod calls the API. The user stays as the image has it, because a
+			// custom command may need root to install socat.
+			AutomountServiceAccountToken: new(false),
 			Containers: []corev1.Container{
 				{
 					Name:    "jump",
 					Image:   h.route.Via.Create.Image,
 					Command: command,
+					SecurityContext: &corev1.SecurityContext{
+						AllowPrivilegeEscalation: new(false),
+						SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+					},
 					Resources: corev1.ResourceRequirements{
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("10m"),

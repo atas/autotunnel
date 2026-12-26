@@ -208,7 +208,7 @@ func (s *Server) handleJumpConnection(localPort int, conn net.Conn) {
 		return
 	}
 
-	handler := NewJumpHandler(route, kubeconfigs, clientset, restConfig, s.verbose)
+	handler := NewJumpHandler(route, clientset, restConfig, s.verbose)
 	if err := handler.HandleConnection(s.ctx, conn, localPort); err != nil {
 		log.Printf("[jump:%d] Connection error: %v", localPort, err)
 	}

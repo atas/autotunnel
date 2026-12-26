@@ -415,7 +415,7 @@ Connect to VPC-internal services through a jump pod. Requires `socat` or `nc` in
 
 With `via.create`, connections wait for the pod to be ready, up to `via.create.timeout`. A pod that autotunnel created is replaced once it has failed, finished or been deleted. A failed or finished pod that it did not create is left alone and the connection fails with an error.
 
-Auto-created pods have labels `app.kubernetes.io/managed-by: autotunnel`. Clean up with:
+Auto-created pods mount no service account token, cannot gain privileges and use the `RuntimeDefault` seccomp profile. They have labels `app.kubernetes.io/managed-by: autotunnel`. Clean up with:
 ```bash
 kubectl delete pod -l app.kubernetes.io/managed-by=autotunnel
 ```

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +18,6 @@ import (
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
-	"github.com/atas/autotunnel/internal/k8sutil"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,11 +44,10 @@ func TestNewJumpHandler(t *testing.T) {
 			Port: 5432,
 		},
 	}
-	kubeconfig := []string{"/path/to/kubeconfig"}
 	clientset := fake.NewSimpleClientset()
 	verbose := true
 
-	handler := NewJumpHandler(route, kubeconfig, clientset, nil, verbose)
+	handler := NewJumpHandler(route, clientset, nil, verbose)
 
 	if handler == nil {
 		t.Fatal("NewJumpHandler returned nil")
@@ -85,7 +84,7 @@ func TestJumpHandler_discoverJumpPod_DirectPod(t *testing.T) {
 	}
 
 	clientset := fake.NewSimpleClientset()
-	handler := NewJumpHandler(route, nil, clientset, nil, false)
+	handler := NewJumpHandler(route, clientset, nil, false)
 
 	podName, containerName, err := handler.discoverJumpPod(context.Background())
 	if err != nil {
@@ -145,7 +144,7 @@ func TestJumpHandler_discoverJumpPod_ViaService(t *testing.T) {
 		},
 	}
 
-	handler := NewJumpHandler(route, nil, clientset, nil, false)
+	handler := NewJumpHandler(route, clientset, nil, false)
 
 	podName, containerName, err := handler.discoverJumpPod(context.Background())
 	if err != nil {
@@ -175,7 +174,7 @@ func TestJumpHandler_discoverJumpPod_ServiceNotFound(t *testing.T) {
 		},
 	}
 
-	handler := NewJumpHandler(route, nil, clientset, nil, false)
+	handler := NewJumpHandler(route, clientset, nil, false)
 
 	_, _, err := handler.discoverJumpPod(context.Background())
 	if err == nil {
@@ -211,82 +210,11 @@ func TestJumpHandler_discoverJumpPod_NoPodsFound(t *testing.T) {
 		},
 	}
 
-	handler := NewJumpHandler(route, nil, clientset, nil, false)
+	handler := NewJumpHandler(route, clientset, nil, false)
 
 	_, _, err := handler.discoverJumpPod(context.Background())
 	if err == nil {
 		t.Fatal("Expected error for no pods found, got nil")
-	}
-}
-
-func TestJumpHandler_findReadyPod_SelectsReady(t *testing.T) {
-	// Create multiple pods, only one is ready
-	readyPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "ready-pod",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"app": "jump"},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-			},
-		},
-	}
-
-	notReadyPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "not-ready-pod",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"app": "jump"},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionFalse},
-			},
-		},
-	}
-
-	clientset := fake.NewSimpleClientset(readyPod, notReadyPod)
-
-	pod, err := k8sutil.FindReadyPod(context.Background(), clientset, "test-ns", map[string]string{"app": "jump"}, "svc")
-	if err != nil {
-		t.Fatalf("FindReadyPod failed: %v", err)
-	}
-
-	if pod.Name != "ready-pod" {
-		t.Errorf("Expected 'ready-pod', got %q", pod.Name)
-	}
-}
-
-func TestJumpHandler_findReadyPod_FallbackToRunning(t *testing.T) {
-	// Create a running but not-ready pod
-	runningPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "running-pod",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"app": "jump"},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionFalse},
-			},
-		},
-	}
-
-	clientset := fake.NewSimpleClientset(runningPod)
-
-	pod, err := k8sutil.FindReadyPod(context.Background(), clientset, "test-ns", map[string]string{"app": "jump"}, "svc")
-	if err != nil {
-		t.Fatalf("FindReadyPod failed: %v", err)
-	}
-
-	// Should fall back to the running pod even though not ready
-	if pod.Name != "running-pod" {
-		t.Errorf("Expected 'running-pod' as fallback, got %q", pod.Name)
 	}
 }
 
@@ -324,14 +252,14 @@ func TestJumpHandler_buildForwardCommand(t *testing.T) {
 			targetHost: "2001:db8::1",
 			targetPort: 5432,
 			wantSocat:  "socat -t 30 'STDIN!!STDOUT,shut-close' 'TCP:[2001:db8::1]:5432'",
-			wantNc:     "nc '[2001:db8::1]' 5432",
+			wantNc:     "nc '2001:db8::1' 5432",
 		},
 		{
 			name:       "IPv6 loopback",
 			targetHost: "::1",
 			targetPort: 3306,
 			wantSocat:  "socat -t 30 'STDIN!!STDOUT,shut-close' 'TCP:[::1]:3306'",
-			wantNc:     "nc '[::1]' 3306",
+			wantNc:     "nc '::1' 3306",
 		},
 	}
 
@@ -343,7 +271,7 @@ func TestJumpHandler_buildForwardCommand(t *testing.T) {
 					Port: tt.targetPort,
 				},
 			}
-			handler := NewJumpHandler(route, nil, nil, nil, false)
+			handler := NewJumpHandler(route, nil, nil, false)
 
 			cmd, err := handler.buildForwardCommand()
 			if err != nil {
@@ -657,7 +585,7 @@ func TestJumpHandler_HandleConnection_NoRestConfig(t *testing.T) {
 		}, nil
 	})
 
-	handler := NewJumpHandler(route, nil, clientset, nil, false)
+	handler := NewJumpHandler(route, clientset, nil, false)
 
 	client, server := net.Pipe()
 	defer server.Close()
@@ -692,7 +620,7 @@ func TestJumpHandler_ensureJumpPodExists_NoCreateConfig(t *testing.T) {
 	}
 
 	clientset := fake.NewSimpleClientset()
-	handler := NewJumpHandler(route, nil, clientset, nil, false)
+	handler := NewJumpHandler(route, clientset, nil, false)
 
 	err := handler.ensureJumpPodExists(context.Background())
 	if err != nil {
@@ -727,7 +655,7 @@ func TestJumpHandler_ensureJumpPodExists_PodAlreadyExists(t *testing.T) {
 		},
 	}
 
-	handler := NewJumpHandler(route, nil, clientset, nil, true)
+	handler := NewJumpHandler(route, clientset, nil, true)
 
 	err := handler.ensureJumpPodExists(context.Background())
 	if err != nil {
@@ -782,7 +710,7 @@ func TestJumpHandler_ensureJumpPodExists_CreatesPod(t *testing.T) {
 		},
 	}
 
-	handler := NewJumpHandler(route, nil, clientset, nil, false)
+	handler := NewJumpHandler(route, clientset, nil, false)
 
 	err := handler.ensureJumpPodExists(context.Background())
 	if err != nil {
@@ -810,7 +738,7 @@ func TestJumpHandler_buildJumpPodSpec(t *testing.T) {
 		},
 	}
 
-	handler := NewJumpHandler(route, nil, nil, nil, false)
+	handler := NewJumpHandler(route, nil, nil, false)
 	pod := handler.buildJumpPodSpec()
 
 	// Verify pod name and namespace
@@ -863,6 +791,18 @@ func TestJumpHandler_buildJumpPodSpec(t *testing.T) {
 	if container.Resources.Limits == nil {
 		t.Error("expected resource limits to be set")
 	}
+
+	// Verify the pod gets no API credential and can't gain privileges
+	if token := pod.Spec.AutomountServiceAccountToken; token == nil || *token {
+		t.Error("expected the service account token not to be mounted")
+	}
+	sc := container.SecurityContext
+	if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Error("expected privilege escalation to be off")
+	}
+	if sc == nil || sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Error("expected the RuntimeDefault seccomp profile")
+	}
 }
 
 func TestJumpHandler_buildJumpPodSpec_CustomCommand(t *testing.T) {
@@ -883,7 +823,7 @@ func TestJumpHandler_buildJumpPodSpec_CustomCommand(t *testing.T) {
 		},
 	}
 
-	handler := NewJumpHandler(route, nil, nil, nil, false)
+	handler := NewJumpHandler(route, nil, nil, false)
 	pod := handler.buildJumpPodSpec()
 
 	// Verify custom command is used
@@ -895,53 +835,6 @@ func TestJumpHandler_buildJumpPodSpec_CustomCommand(t *testing.T) {
 		if container.Command[i] != cmd {
 			t.Errorf("expected command[%d]=%q, got %q", i, cmd, container.Command[i])
 		}
-	}
-}
-
-func TestWaitForPodReady_Timeout(t *testing.T) {
-	// Create a pod that never becomes ready
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "autotunnel-jump",
-			Namespace: "test-ns",
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodPending,
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionFalse},
-			},
-		},
-	}
-
-	clientset := fake.NewSimpleClientset(pod)
-
-	// Use a short timeout for testing
-	err := k8sutil.WaitForPodReady(context.Background(), clientset, "test-ns", "autotunnel-jump", 100*time.Millisecond)
-	if err == nil {
-		t.Error("expected timeout error, got nil")
-	}
-}
-
-func TestWaitForPodReady_PodFailed(t *testing.T) {
-	// Create a pod that fails
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "autotunnel-jump",
-			Namespace: "test-ns",
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodFailed,
-		},
-	}
-
-	clientset := fake.NewSimpleClientset(pod)
-
-	err := k8sutil.WaitForPodReady(context.Background(), clientset, "test-ns", "autotunnel-jump", 5*time.Second)
-	if err == nil {
-		t.Error("expected error for failed pod, got nil")
-	}
-	if !strings.Contains(err.Error(), "failed") {
-		t.Errorf("expected error about pod failure, got: %v", err)
 	}
 }
 
@@ -977,7 +870,7 @@ func TestJumpHandler_discoverJumpPod_WithCreate(t *testing.T) {
 		},
 	}
 
-	handler := NewJumpHandler(route, nil, clientset, nil, false)
+	handler := NewJumpHandler(route, clientset, nil, false)
 
 	podName, containerName, err := handler.discoverJumpPod(context.Background())
 	if err != nil {
@@ -1057,7 +950,7 @@ func setPodReady(t *testing.T, clientset *fake.Clientset) {
 
 func TestJumpHandler_ensureJumpPodExists_WaitsForPendingPod(t *testing.T) {
 	clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: corev1.PodPending}))
-	handler := NewJumpHandler(createRoute(10*time.Second), nil, clientset, nil, false)
+	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
 	var ready atomic.Bool
 	go func() {
@@ -1079,7 +972,7 @@ func TestJumpHandler_ensureJumpPodExists_WaitsForPendingPod(t *testing.T) {
 
 func TestJumpHandler_ensureJumpPodExists_TimesOutOnPendingPod(t *testing.T) {
 	clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: corev1.PodPending}))
-	handler := NewJumpHandler(createRoute(100*time.Millisecond), nil, clientset, nil, false)
+	handler := NewJumpHandler(createRoute(100*time.Millisecond), clientset, nil, false)
 
 	if err := handler.ensureJumpPodExists(context.Background()); err == nil {
 		t.Fatal("expected a timeout for a pod that never becomes ready")
@@ -1091,7 +984,7 @@ func TestJumpHandler_ensureJumpPodExists_RecreatesFinishedPod(t *testing.T) {
 		t.Run(string(phase), func(t *testing.T) {
 			clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: phase}))
 			readyOnCreate(clientset)
-			handler := NewJumpHandler(createRoute(10*time.Second), nil, clientset, nil, false)
+			handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
 			if err := handler.ensureJumpPodExists(context.Background()); err != nil {
 				t.Fatalf("ensureJumpPodExists: %v", err)
@@ -1127,7 +1020,7 @@ func TestJumpHandler_ensureJumpPodExists_KeepsPodItDidNotCreate(t *testing.T) {
 	pod := managedPod(corev1.PodStatus{Phase: corev1.PodFailed})
 	pod.Labels = nil
 	clientset := fake.NewSimpleClientset(pod)
-	handler := NewJumpHandler(createRoute(10*time.Second), nil, clientset, nil, false)
+	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
 	err := handler.ensureJumpPodExists(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "not created by autotunnel") {
@@ -1145,7 +1038,7 @@ func TestJumpHandler_ensureJumpPodExists_WaitsOutTerminatingPod(t *testing.T) {
 	pod.DeletionTimestamp = &now
 	clientset := fake.NewSimpleClientset(pod)
 	readyOnCreate(clientset)
-	handler := NewJumpHandler(createRoute(10*time.Second), nil, clientset, nil, false)
+	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
 	go func() {
 		time.Sleep(200 * time.Millisecond)
@@ -1176,7 +1069,7 @@ func TestJumpHandler_ensureJumpPodExists_LostDeleteRaceIsNotFatal(t *testing.T) 
 		}
 		return true, nil, errors.NewConflict(schema.GroupResource{Resource: "pods"}, "autotunnel-jump", fmt.Errorf("uid mismatch"))
 	})
-	handler := NewJumpHandler(createRoute(10*time.Second), nil, clientset, nil, false)
+	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
 	if err := handler.ensureJumpPodExists(context.Background()); err != nil {
 		t.Fatalf("ensureJumpPodExists: %v", err)
@@ -1200,7 +1093,7 @@ func TestJumpHandler_ensureJumpPodExists_ConcurrentFirstConnections(t *testing.T
 		go func() {
 			defer wg.Done()
 			// server.go builds one handler per connection, so these share nothing.
-			handler := NewJumpHandler(route, nil, clientset, nil, false)
+			handler := NewJumpHandler(route, clientset, nil, false)
 			if err := handler.ensureJumpPodExists(context.Background()); err != nil {
 				t.Errorf("ensureJumpPodExists: %v", err)
 			}
@@ -1250,7 +1143,7 @@ func runForwardCommand(t *testing.T, cmd string, tools map[string]int) (log []st
 
 func forwardCommandFor(t *testing.T, host string, port int) string {
 	t.Helper()
-	handler := NewJumpHandler(config.JumpRouteConfig{Target: config.TargetConfig{Host: host, Port: port}}, nil, nil, nil, false)
+	handler := NewJumpHandler(config.JumpRouteConfig{Target: config.TargetConfig{Host: host, Port: port}}, nil, nil, false)
 	cmd, err := handler.buildForwardCommand()
 	if err != nil {
 		t.Fatalf("buildForwardCommand: %v", err)
@@ -1307,14 +1200,14 @@ func TestShellQuote(t *testing.T) {
 }
 
 func TestBuildForwardCommand_RejectsInvalidHost(t *testing.T) {
-	handler := NewJumpHandler(config.JumpRouteConfig{Target: config.TargetConfig{Host: "db; rm -rf /", Port: 1}}, nil, nil, nil, false)
+	handler := NewJumpHandler(config.JumpRouteConfig{Target: config.TargetConfig{Host: "db; rm -rf /", Port: 1}}, nil, nil, false)
 	if cmd, err := handler.buildForwardCommand(); err == nil {
 		t.Errorf("expected an error, got command %q", cmd)
 	}
 }
 
 // fakeExecProcess plays the remote process behind the exec API.
-type fakeExecProcess func(stdin io.Reader, stdout io.WriteCloser)
+type fakeExecProcess func(stdin io.Reader, stdout, stderr io.WriteCloser)
 
 // fakeExecHandler returns a handler whose exec calls go over real SPDY through
 // real client-go to process, so client-go's stream handling is part of the test.
@@ -1344,7 +1237,7 @@ func fakeExecHandler(t *testing.T, process fakeExecProcess) *JumpHandler {
 			}
 		}
 
-		process(byType[corev1.StreamTypeStdin], byType[corev1.StreamTypeStdout])
+		process(byType[corev1.StreamTypeStdin], byType[corev1.StreamTypeStdout], byType[corev1.StreamTypeStderr])
 
 		byType[corev1.StreamTypeStdout].Close()
 		byType[corev1.StreamTypeStderr].Close()
@@ -1365,7 +1258,7 @@ func fakeExecHandler(t *testing.T, process fakeExecProcess) *JumpHandler {
 		Via:       config.ViaConfig{Pod: "jump"},
 		Target:    config.TargetConfig{Host: "db.internal", Port: 6379},
 	}
-	return NewJumpHandler(route, nil, clientset, restConfig, false)
+	return NewJumpHandler(route, clientset, restConfig, false)
 }
 
 func tcpConnPair(t *testing.T) (client, server *net.TCPConn) {
@@ -1388,7 +1281,7 @@ func tcpConnPair(t *testing.T) (client, server *net.TCPConn) {
 }
 
 func TestJumpHandler_HandleConnection_ClientHalfCloseKeepsResponse(t *testing.T) {
-	handler := fakeExecHandler(t, func(stdin io.Reader, stdout io.WriteCloser) {
+	handler := fakeExecHandler(t, func(stdin io.Reader, stdout, _ io.WriteCloser) {
 		request, _ := io.ReadAll(stdin) // only returns once stdin was half-closed
 		time.Sleep(200 * time.Millisecond)
 		_, _ = fmt.Fprintf(stdout, "RESP-to-%s", request)
@@ -1424,7 +1317,7 @@ func TestJumpHandler_HandleConnection_ClientHalfCloseKeepsResponse(t *testing.T)
 // alive for its -t period waiting for stdin.
 func TestJumpHandler_HandleConnection_TargetCloseReachesClient(t *testing.T) {
 	stdinClosed := make(chan struct{})
-	handler := fakeExecHandler(t, func(stdin io.Reader, stdout io.WriteCloser) {
+	handler := fakeExecHandler(t, func(stdin io.Reader, stdout, _ io.WriteCloser) {
 		_, _ = io.WriteString(stdout, "BYE")
 		stdout.Close()
 		_, _ = io.Copy(io.Discard, stdin)
@@ -1463,5 +1356,46 @@ func TestJumpHandler_HandleConnection_TargetCloseReachesClient(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("HandleConnection did not return")
+	}
+}
+
+// logLines passes each log line on as it is written.
+type logLines chan string
+
+func (l logLines) Write(p []byte) (int, error) {
+	l <- string(p)
+	return len(p), nil
+}
+
+// The pod writes stderr, so it must not be able to add log lines or send escape sequences.
+func TestJumpHandler_HandleConnection_QuotesStderr(t *testing.T) {
+	handler := fakeExecHandler(t, func(stdin io.Reader, _, stderr io.WriteCloser) {
+		_, _ = io.WriteString(stderr, "Connection refused\n\x1b[2Jfake line\n")
+		_, _ = io.Copy(io.Discard, stdin)
+	})
+	client, server := tcpConnPair(t)
+
+	lines := make(logLines, 100)
+	log.SetOutput(lines)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	done := make(chan error, 1)
+	go func() { done <- handler.HandleConnection(context.Background(), server, 6379) }()
+
+	timeout := time.After(5 * time.Second)
+	for logged := false; !logged; {
+		select {
+		case line := <-lines:
+			if logged = strings.Contains(line, "Connection refused"); logged && !strings.Contains(line, `"Connection refused\n\x1b[2Jfake line"`) {
+				t.Errorf("stderr was logged raw: %q", line)
+			}
+		case <-timeout:
+			t.Fatal("stderr was not logged")
+		}
+	}
+
+	_ = client.Close()
+	if err := <-done; err != nil {
+		t.Errorf("HandleConnection: %v", err)
 	}
 }
