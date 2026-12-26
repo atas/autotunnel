@@ -70,6 +70,8 @@ func TestExpandTilde(t *testing.T) {
 	}{
 		{"~/bin", home + "/bin"},
 		{"~/.local/bin", home + "/.local/bin"},
+		{"~", home},
+		{"~bob/bin", "~bob/bin"},
 		{"/absolute/path", "/absolute/path"},
 		{"relative/path", "relative/path"},
 	}

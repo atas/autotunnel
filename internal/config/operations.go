@@ -19,6 +19,13 @@ func (c *Config) ShouldAutoReload() bool {
 	return *c.AutoReloadConfig
 }
 
+// HTTPRoute returns the static route for a hostname, however the client spelled it: hostnames
+// are case-insensitive, and LoadConfig keeps the route keys in lowercase.
+func (c *Config) HTTPRoute(hostname string) (K8sRouteConfig, bool) {
+	route, ok := c.HTTP.K8s.Routes[strings.ToLower(hostname)]
+	return route, ok
+}
+
 func (c *Config) PrintRoutes() {
 	fmt.Printf("Routes (%d):\n", len(c.HTTP.K8s.Routes))
 	parts := strings.Split(c.HTTP.ListenAddr, ":")

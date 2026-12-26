@@ -24,6 +24,8 @@ func DefaultConfig() *Config {
 	}
 }
 
+// CreateDefaultConfig writes the template for its owner only, as the routes added to it tell other
+// local users what to ask the unauthenticated listener for.
 func CreateDefaultConfig(path string) error {
-	return os.WriteFile(path, []byte(defaultConfigTemplate), 0644)
+	return os.WriteFile(path, []byte(defaultConfigTemplate), 0600)
 }

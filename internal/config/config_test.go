@@ -60,6 +60,38 @@ tpc:
 	}
 }
 
+func TestLoadConfig_HTTPRoutesIgnoreCase(t *testing.T) {
+	cfg, logs, err := loadWithLogs(t, `apiVersion: autotunnel/v1
+http:
+  listen: "127.0.0.1:8989"
+  idle_timeout: 60m
+  k8s:
+    routes:
+      ArgoCD.localhost: {context: c, namespace: n, service: argocd, port: 80}
+      Grafana.localhost: {context: c, namespace: n, service: capital, port: 80}
+      grafana.localhost: {context: c, namespace: n, service: lower, port: 80}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]string{
+		"argocd.localhost":  "argocd",
+		"ArgoCD.localhost":  "argocd",
+		"grafana.localhost": "lower",
+		"GRAFANA.localhost": "lower",
+	} {
+		if route, ok := cfg.HTTPRoute(host); !ok || route.Service != want {
+			t.Errorf("HTTPRoute(%q) = %q, %v, want %q", host, route.Service, ok, want)
+		}
+	}
+	if len(cfg.HTTP.K8s.Routes) != 2 {
+		t.Errorf("routes = %v, want 2", cfg.HTTP.K8s.Routes)
+	}
+	if strings.Count(logs, "Warning") != 1 || !strings.Contains(logs, `"Grafana.localhost"`) {
+		t.Errorf("logs = %q, want one warning, about Grafana.localhost", logs)
+	}
+}
+
 func TestLoadConfig_NoWarningsForKnownKeys(t *testing.T) {
 	if _, logs, err := loadWithLogs(t, defaultConfigTemplate); err != nil || logs != "" {
 		t.Errorf("Default config: err=%v logs=%q", err, logs)
@@ -899,6 +931,15 @@ func TestCreateDefaultConfig(t *testing.T) {
 	// Verify file exists
 	if !FileExists(configPath) {
 		t.Error("expected config file to be created")
+	}
+
+	// Other local users must not read it
+	info, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Errorf("expected mode 0600, got %o", mode)
 	}
 
 	// Verify file has content

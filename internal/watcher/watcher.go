@@ -235,6 +235,11 @@ func (c chain) snapshot() string {
 }
 
 func (cw *ConfigWatcher) reloadConfig() {
+	current := cw.GetConfig()
+	if !current.ShouldAutoReload() {
+		return // the edit that turned it off was the last one to apply
+	}
+
 	log.Println("Config file changed, validating...")
 
 	newConfig, err := config.LoadConfig(cw.configPath)
@@ -247,7 +252,6 @@ func (cw *ConfigWatcher) reloadConfig() {
 		newConfig.Verbose = true
 	}
 
-	current := cw.GetConfig()
 	if reflect.DeepEqual(current, newConfig) {
 		log.Println("Config unchanged, nothing to do")
 		return
@@ -261,6 +265,10 @@ func (cw *ConfigWatcher) reloadConfig() {
 	cw.mu.Lock()
 	cw.currentConfig = newConfig
 	cw.mu.Unlock()
+
+	if !newConfig.ShouldAutoReload() {
+		log.Println("auto_reload_config is now false, further config changes need a restart")
+	}
 
 	// Signal main.go to restart the application
 	// Non-blocking send (channel has capacity 1)

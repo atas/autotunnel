@@ -354,7 +354,7 @@ tcp:
 
 ### HTTP Route Options
 
-Each route requires either `service` or `pod` (mutually exclusive):
+Route hostnames are case-insensitive. Each route requires either `service` or `pod` (mutually exclusive):
 
 | Field       | Description                                                 |
 | ----------- | ----------------------------------------------------------- |

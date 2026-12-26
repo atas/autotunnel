@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -49,7 +51,25 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 
+	lowercaseHostnames(cfg.HTTP.K8s.Routes)
+
 	return cfg, nil
+}
+
+// lowercaseHostnames puts the route keys in lowercase, which is how browsers send hostnames.
+func lowercaseHostnames(routes map[string]K8sRouteConfig) {
+	for _, hostname := range slices.Sorted(maps.Keys(routes)) { // sorted, so that the same one is kept on every load
+		lower := strings.ToLower(hostname)
+		if lower == hostname {
+			continue
+		}
+		if _, exists := routes[lower]; exists {
+			log.Printf("Warning: ignoring route %q, there is another one for %q and hostnames are case-insensitive", hostname, lower)
+		} else {
+			routes[lower] = routes[hostname]
+		}
+		delete(routes, hostname)
+	}
 }
 
 // warnUnknownKeys logs keys that no field takes, typos most likely. They are not errors, so that
@@ -81,19 +101,13 @@ func resolveKubeconfigs(configValue string) []string {
 
 	paths := filepath.SplitList(pathStr)
 
-	home, _ := os.UserHomeDir()
 	resolved := make([]string, 0, len(paths))
 	for _, p := range paths {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
-		if strings.HasPrefix(p, "~/") {
-			p = filepath.Join(home, p[2:])
-		} else if p == "~" {
-			p = home
-		}
-		resolved = append(resolved, p)
+		resolved = append(resolved, expandTilde(p))
 	}
 
 	return resolved

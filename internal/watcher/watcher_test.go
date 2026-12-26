@@ -18,6 +18,7 @@ import (
 
 // TestConfigWatcher_DetectsFileChanges verifies the watcher detects config file changes
 func TestConfigWatcher_DetectsFileChanges(t *testing.T) {
+	t.Parallel()
 	// Create temp directory (isolated, auto-cleaned)
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "test-config.yaml")
@@ -98,6 +99,7 @@ http:
 
 // TestConfigWatcher_DetectsAtomicRename verifies watcher detects atomic save (rename) operations
 func TestConfigWatcher_DetectsAtomicRename(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "test-config.yaml")
 
@@ -180,6 +182,7 @@ http:
 
 // TestConfigWatcher_InvalidConfigKeepsCurrent verifies invalid configs don't break things
 func TestConfigWatcher_InvalidConfigKeepsCurrent(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "test-config.yaml")
 
@@ -254,6 +257,7 @@ http:
 
 // TestConfigWatcher_StopGracefully verifies watcher stops cleanly
 func TestConfigWatcher_StopGracefully(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "test-config.yaml")
 
@@ -303,6 +307,7 @@ http:
 
 // TestConfigWatcher_PreservesCliVerbose verifies that CLI --verbose flag is preserved across reloads
 func TestConfigWatcher_PreservesCliVerbose(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "test-config.yaml")
 
@@ -493,6 +498,7 @@ func captureLog(t *testing.T) *syncBuffer {
 }
 
 func TestConfigWatcher_ConsecutiveAtomicSaves(t *testing.T) {
+	t.Parallel()
 	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 	writeFile(t, configPath, routeConfig("initial.localhost"))
 	w := startWatcher(t, configPath, false)
@@ -504,6 +510,7 @@ func TestConfigWatcher_ConsecutiveAtomicSaves(t *testing.T) {
 }
 
 func TestConfigWatcher_DeleteAndRecreate(t *testing.T) {
+	t.Parallel()
 	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 	writeFile(t, configPath, routeConfig("initial.localhost"))
 	w := startWatcher(t, configPath, false)
@@ -521,6 +528,7 @@ func TestConfigWatcher_DeleteAndRecreate(t *testing.T) {
 }
 
 func TestConfigWatcher_MoveAwayAndRecreate(t *testing.T) {
+	t.Parallel()
 	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 	writeFile(t, configPath, routeConfig("initial.localhost"))
 	w := startWatcher(t, configPath, false)
@@ -577,6 +585,7 @@ func TestConfigWatcher_IgnoresOtherFilesInDirectory(t *testing.T) {
 }
 
 func TestConfigWatcher_SymlinkTargetEdits(t *testing.T) {
+	t.Parallel()
 	linkDir, targetDir := t.TempDir(), t.TempDir()
 	configPath := filepath.Join(linkDir, "cfg.yaml")
 	target := filepath.Join(targetDir, "real.yaml")
@@ -596,6 +605,7 @@ func TestConfigWatcher_SymlinkTargetEdits(t *testing.T) {
 }
 
 func TestConfigWatcher_SymlinkRetarget(t *testing.T) {
+	t.Parallel()
 	linkDir, oldDir, newDir := t.TempDir(), t.TempDir(), t.TempDir()
 	configPath := filepath.Join(linkDir, "cfg.yaml")
 	oldTarget := filepath.Join(oldDir, "real.yaml")
@@ -625,6 +635,7 @@ func TestConfigWatcher_SymlinkRetarget(t *testing.T) {
 
 // Kubernetes ConfigMap mounts: cfg.yaml -> ..data/cfg.yaml and ..data -> ..v1. Only ..data changes.
 func TestConfigWatcher_IntermediateSymlinkRetarget(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "cfg.yaml")
 	for _, version := range []string{"..v1", "..v2"} {
@@ -651,6 +662,7 @@ func TestConfigWatcher_IntermediateSymlinkRetarget(t *testing.T) {
 
 // cfg.yaml -> chain/link.yaml -> real.yaml. The link in chain moves, so chain must be watched too.
 func TestConfigWatcher_RetargetInUnwatchedDirectory(t *testing.T) {
+	t.Parallel()
 	linkDir, chainDir, oldDir, newDir := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	configPath := filepath.Join(linkDir, "cfg.yaml")
 	chainLink := filepath.Join(chainDir, "link.yaml")
@@ -708,6 +720,7 @@ func openFiles(t *testing.T) int {
 
 // The watch on a symlink's target must move to the file that replaced it
 func TestConfigWatcher_SymlinkTargetWriteAfterReplace(t *testing.T) {
+	t.Parallel()
 	linkDir, targetDir := t.TempDir(), t.TempDir()
 	configPath := filepath.Join(linkDir, "cfg.yaml")
 	target := filepath.Join(targetDir, "real.yaml")
@@ -806,6 +819,7 @@ func TestConfigWatcher_BusyPortKeepsCurrent(t *testing.T) {
 }
 
 func TestConfigWatcher_UnusableListenAddressKeepsCurrent(t *testing.T) {
+	t.Parallel()
 	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 	writeFile(t, configPath, routeConfig("initial.localhost"))
 	w := startWatcher(t, configPath, false)
@@ -821,6 +835,7 @@ func TestConfigWatcher_UnusableListenAddressKeepsCurrent(t *testing.T) {
 
 // Ports the running config holds are busy because of ourselves, so they must not block a reload.
 func TestConfigWatcher_PortsWeHoldDoNotBlockReload(t *testing.T) {
+	t.Parallel()
 	tcpPort, _ := holdPort(t)
 	httpPort, _ := holdPort(t)
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", httpPort)
@@ -843,6 +858,7 @@ func TestConfigWatcher_PortsWeHoldDoNotBlockReload(t *testing.T) {
 }
 
 func TestConfigWatcher_SkipsUnchangedConfig(t *testing.T) {
+	t.Parallel()
 	content := routeConfig("initial.localhost")
 	tests := []struct {
 		name string
@@ -865,6 +881,7 @@ func TestConfigWatcher_SkipsUnchangedConfig(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 			writeFile(t, configPath, content)
 			w := startWatcher(t, configPath, false)
@@ -884,10 +901,12 @@ func TestConfigWatcher_SkipsUnchangedConfig(t *testing.T) {
 }
 
 func TestConfigWatcher_VerboseComparison(t *testing.T) {
+	t.Parallel()
 	plain := routeConfig("initial.localhost")
 	verbose := "verbose: true\n" + plain
 
 	t.Run("cli flag, same file", func(t *testing.T) {
+		t.Parallel()
 		configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 		writeFile(t, configPath, plain)
 		w := startWatcher(t, configPath, true)
@@ -897,6 +916,7 @@ func TestConfigWatcher_VerboseComparison(t *testing.T) {
 	})
 
 	t.Run("cli flag, file turns verbose on", func(t *testing.T) {
+		t.Parallel()
 		configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 		writeFile(t, configPath, plain)
 		w := startWatcher(t, configPath, true)
@@ -906,6 +926,7 @@ func TestConfigWatcher_VerboseComparison(t *testing.T) {
 	})
 
 	t.Run("no cli flag, file turns verbose on", func(t *testing.T) {
+		t.Parallel()
 		configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 		writeFile(t, configPath, plain)
 		w := startWatcher(t, configPath, false)
@@ -921,6 +942,7 @@ func TestConfigWatcher_VerboseComparison(t *testing.T) {
 // A file in the same directory written more often than the debounce, like a shell history in $HOME,
 // must not keep pushing the reload back.
 func TestConfigWatcher_BusyNeighbourDoesNotDelayReload(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "cfg.yaml")
 	writeFile(t, configPath, routeConfig("initial.localhost"))
@@ -950,6 +972,7 @@ func TestConfigWatcher_BusyNeighbourDoesNotDelayReload(t *testing.T) {
 }
 
 func TestConfigWatcher_RestoreConfigKeepsNewerConfig(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "cfg.yaml")
 	writeFile(t, configPath, routeConfig("initial.localhost"))
@@ -979,6 +1002,7 @@ func TestConfigWatcher_RestoreConfigKeepsNewerConfig(t *testing.T) {
 // A directory on the way to the config can be deleted and created again, as a dotfiles tool or
 // restoring a backup does. Its parent is watched while it is gone, so the new one is watched too.
 func TestConfigWatcher_DirectoryRecreated(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "dotfiles")
 	if err := os.Mkdir(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -1081,5 +1105,28 @@ func TestConfigWatcher_SeveralUnwatchableDirectoriesLoggedOnce(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if n := strings.Count(logs.String(), "can't watch"); n != 1 {
 		t.Errorf("watch errors logged %d times, want once: %s", n, logs.String())
+	}
+}
+
+// The edit that turns auto-reload off is the last one applied, as the config says that changes need
+// a restart while it is off.
+func TestConfigWatcher_AutoReloadTurnedOff(t *testing.T) {
+	logs := captureLog(t)
+	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
+	writeFile(t, configPath, routeConfig("initial.localhost"))
+	w := startWatcher(t, configPath, false)
+
+	writeFile(t, configPath, "auto_reload_config: false\n"+routeConfig("off.localhost"))
+	expectReload(t, w, "off.localhost")
+	current := w.GetConfig()
+
+	// Not even turning it back on applies
+	writeFile(t, configPath, routeConfig("later.localhost"))
+	expectNoReload(t, w)
+	if w.GetConfig() != current {
+		t.Error("Expected current config to be kept")
+	}
+	if n := strings.Count(logs.String(), "further config changes need a restart"); n != 1 {
+		t.Errorf("Expected one log line about the restart, got %d: %s", n, logs.String())
 	}
 }
