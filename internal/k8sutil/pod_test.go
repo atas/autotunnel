@@ -2,7 +2,9 @@ package k8sutil
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -230,5 +232,110 @@ func TestFindReadyPod_MultipleLabels(t *testing.T) {
 	}
 	if pod.Name != "pod-multi-label" {
 		t.Errorf("FindReadyPod() selected %q, want %q", pod.Name, "pod-multi-label")
+	}
+}
+
+// A pod being deleted stays running and ready for its grace period.
+func TestFindReadyPod_TerminatingPods(t *testing.T) {
+	pod := func(name string, ready corev1.ConditionStatus, terminating bool) *corev1.Pod {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-ns", Labels: map[string]string{"app": "test"}},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}},
+			},
+		}
+		if terminating {
+			p.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		}
+		return p
+	}
+	const ready, notReady = corev1.ConditionTrue, corev1.ConditionFalse
+
+	// The fake clientset lists pods by name
+	tests := []struct {
+		name string
+		pods []*corev1.Pod
+		want string
+	}{
+		{"ready pod wins", []*corev1.Pod{pod("a", ready, true), pod("b", notReady, false), pod("c", ready, false)}, "c"},
+		{"running pod wins", []*corev1.Pod{pod("a", ready, true), pod("b", notReady, false)}, "b"},
+		{"only terminating", []*corev1.Pod{pod("a", notReady, true), pod("b", ready, true)}, "b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := fake.NewSimpleClientset()
+			for _, p := range tt.pods {
+				if err := fakeClient.Tracker().Add(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := FindReadyPod(context.Background(), fakeClient, "test-ns", map[string]string{"app": "test"}, "test-svc")
+			if err != nil {
+				t.Fatalf("FindReadyPod() error = %v", err)
+			}
+			if got.Name != tt.want {
+				t.Errorf("FindReadyPod() selected %q, want %q", got.Name, tt.want)
+			}
+		})
+	}
+}
+
+func TestFindReadyPod_NoSelector(t *testing.T) {
+	fakeClient := fake.NewSimpleClientset()
+
+	_, err := FindReadyPod(context.Background(), fakeClient, "test-ns", nil, "test-svc")
+	if err == nil || !strings.Contains(err.Error(), "service test-svc has no selector") {
+		t.Errorf("FindReadyPod() error = %v, want one saying the service has no selector", err)
+	}
+	if n := len(fakeClient.Actions()); n != 0 {
+		t.Errorf("FindReadyPod() made %d API calls, want none", n)
+	}
+}
+
+func TestWaitForPodReady_Timeout(t *testing.T) {
+	// Create a pod that never becomes ready
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "autotunnel-jump",
+			Namespace: "test-ns",
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+			},
+		},
+	}
+
+	clientset := fake.NewSimpleClientset(pod)
+
+	// Use a short timeout for testing
+	err := WaitForPodReady(context.Background(), clientset, "test-ns", "autotunnel-jump", 100*time.Millisecond)
+	if err == nil {
+		t.Error("expected timeout error, got nil")
+	}
+}
+
+func TestWaitForPodReady_PodFailed(t *testing.T) {
+	// Create a pod that fails
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "autotunnel-jump",
+			Namespace: "test-ns",
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+		},
+	}
+
+	clientset := fake.NewSimpleClientset(pod)
+
+	err := WaitForPodReady(context.Background(), clientset, "test-ns", "autotunnel-jump", 5*time.Second)
+	if err == nil {
+		t.Error("expected error for failed pod, got nil")
+	}
+	if !strings.Contains(err.Error(), "failed") {
+		t.Errorf("expected error about pod failure, got: %v", err)
 	}
 }
