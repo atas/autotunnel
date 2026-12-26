@@ -72,24 +72,9 @@ jobs:
 
       - name: Wait for pods
         run: |
-          # Original services
-          kubectl wait --for=condition=ready pod -l app=nginx -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=echo -n autotunnel-test --timeout=120s
-          # New services for expanded test coverage
-          kubectl wait --for=condition=ready pod -l app=nginx-tls -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=echo-named-ports -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=multi-port -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=websocket-echo -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=standalone-pod -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=echo-headers -n autotunnel-test --timeout=120s
-          # TCP echo services
-          kubectl wait --for=condition=ready pod -l app=tcp-echo -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=tcp-echo-alt -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=tcp-echo-standalone -n autotunnel-test --timeout=120s
-          # Socat/jump-host test services
-          kubectl wait --for=condition=ready pod -l app=bastion-jump -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=bastion-standalone -n autotunnel-test --timeout=120s
-          kubectl wait --for=condition=ready pod -l app=tcp-target -n autotunnel-test --timeout=120s
+          # Deployments first: their pods may not exist yet, and --all only sees those that do
+          kubectl wait --for=condition=available deployment --all -n autotunnel-test --timeout=180s
+          kubectl wait --for=condition=ready pod --all -n autotunnel-test --timeout=180s
 
       - name: Build binary
         run: go build -o autotunnel .

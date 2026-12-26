@@ -37,5 +37,9 @@ linters:
         - "-QF1008"  # Could remove embedded field from selector
         - "-QF1011"  # Could omit type from declaration
 
+formatters:
+  enable:
+    - gofmt
+
 run:
   timeout: 3m

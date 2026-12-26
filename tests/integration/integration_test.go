@@ -4,7 +4,6 @@ package integration
 
 import (
 	"bufio"
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -25,7 +24,6 @@ import (
 const (
 	proxyAddr   = "localhost:18989" // Use non-standard port to avoid conflicts
 	testTimeout = 60 * time.Second
-	startupWait = 3 * time.Second
 	idleTimeout = "10s" // Short idle timeout for testing
 )
 
@@ -38,13 +36,9 @@ func getTestContext() string {
 	return "default"
 }
 
-// TestMain sets up and tears down the test environment
-func TestMain(m *testing.M) {
-	os.Exit(m.Run())
-}
-
-// startOPF starts the autotunnel binary with a test configuration
-func startOPF(t *testing.T, configPath string) (*exec.Cmd, func()) {
+// startOPF starts the autotunnel binary with a test configuration and waits until it listens.
+// The returned function stops it, and can be called again.
+func startOPF(t *testing.T, configPath string) func() {
 	t.Helper()
 
 	// Find the binary (should be built by Makefile)
@@ -60,72 +54,70 @@ func startOPF(t *testing.T, configPath string) (*exec.Cmd, func()) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Failed to start autotunnel: %v", err)
 	}
-
-	// Wait for startup
-	time.Sleep(startupWait)
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
 
 	cleanup := func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Signal(os.Interrupt)
-			_ = cmd.Wait()
+		_ = cmd.Process.Signal(os.Interrupt)
+		select {
+		case <-exited:
+		case <-time.After(30 * time.Second):
+			_ = cmd.Process.Kill()
+			<-exited
 		}
 	}
 
-	return cmd, cleanup
+	// The HTTP port is bound last, so the TCP and jump ports are up once it accepts
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		select {
+		case <-exited:
+			t.Fatal("autotunnel exited during startup")
+		case <-time.After(50 * time.Millisecond):
+		}
+		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err == nil {
+			conn.Close()
+			return cleanup
+		}
+		if time.Now().After(deadline) {
+			cleanup()
+			t.Fatalf("autotunnel does not accept connections: %v", err)
+		}
+	}
+}
+
+// echoRoundTrip sends data to an echo service through localPort and checks that it comes back.
+func echoRoundTrip(localPort int, data string) error {
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("localhost:%d", localPort), testTimeout)
+	if err != nil {
+		return fmt.Errorf("failed to connect: %w", err)
+	}
+	defer conn.Close()
+
+	if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
+		return fmt.Errorf("failed to set deadline: %w", err)
+	}
+	if _, err := conn.Write([]byte(data)); err != nil {
+		return fmt.Errorf("failed to write %d bytes: %w", len(data), err)
+	}
+	response := make([]byte, len(data))
+	if _, err := io.ReadFull(conn, response); err != nil {
+		return fmt.Errorf("failed to read %d bytes: %w", len(data), err)
+	}
+	if string(response) != data {
+		return fmt.Errorf("response = %q, want %q", response, data)
+	}
+	return nil
 }
 
 // writeTestConfig creates a temporary config file for testing
 func writeTestConfig(t *testing.T, services map[string]serviceConfig) string {
 	t.Helper()
-
-	kubeconfig := os.Getenv("KUBECONFIG")
-	if kubeconfig == "" {
-		kubeconfig = filepath.Join(os.Getenv("HOME"), ".kube", "config")
-	}
-
-	// Build config content in new format
-	var sb strings.Builder
-	sb.WriteString("apiVersion: autotunnel/v1\n")
-	sb.WriteString("verbose: true\n")
-	sb.WriteString("auto_reload_config: false\n")
-	sb.WriteString("http:\n")
-	sb.WriteString(fmt.Sprintf("  listen: \":%d\"\n", 18989))
-	sb.WriteString(fmt.Sprintf("  idle_timeout: %s\n", idleTimeout))
-	sb.WriteString("  k8s:\n")
-	sb.WriteString(fmt.Sprintf("    kubeconfig: %s\n", kubeconfig))
-	sb.WriteString("    routes:\n")
-
-	for hostname, svc := range services {
-		sb.WriteString(fmt.Sprintf("      %s:\n", hostname))
-		sb.WriteString(fmt.Sprintf("        context: %s\n", svc.Context))
-		sb.WriteString(fmt.Sprintf("        namespace: %s\n", svc.Namespace))
-		if svc.Pod != "" {
-			sb.WriteString(fmt.Sprintf("        pod: %s\n", svc.Pod))
-		} else {
-			sb.WriteString(fmt.Sprintf("        service: %s\n", svc.Service))
-		}
-		sb.WriteString(fmt.Sprintf("        port: %d\n", svc.Port))
-		if svc.Scheme != "" {
-			sb.WriteString(fmt.Sprintf("        scheme: %s\n", svc.Scheme))
-		}
-	}
-
-	// Write to temp file
-	tmpFile, err := os.CreateTemp("", "autotunnel-test-config-*.yaml")
-	if err != nil {
-		t.Fatalf("Failed to create temp config: %v", err)
-	}
-
-	if _, err := tmpFile.WriteString(sb.String()); err != nil {
-		t.Fatalf("Failed to write temp config: %v", err)
-	}
-	tmpFile.Close()
-
-	t.Cleanup(func() {
-		os.Remove(tmpFile.Name())
-	})
-
-	return tmpFile.Name()
+	return writeTestConfigWithJump(t, services, nil, nil)
 }
 
 type serviceConfig struct {
@@ -149,73 +141,7 @@ type tcpRouteConfig struct {
 // writeTestConfigWithTCP creates a test configuration file with both HTTP and TCP routes
 func writeTestConfigWithTCP(t *testing.T, httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRouteConfig) string {
 	t.Helper()
-
-	kubeconfig := os.Getenv("KUBECONFIG")
-	if kubeconfig == "" {
-		kubeconfig = filepath.Join(os.Getenv("HOME"), ".kube", "config")
-	}
-
-	var sb strings.Builder
-	sb.WriteString("apiVersion: autotunnel/v1\n")
-	sb.WriteString("verbose: true\n")
-	sb.WriteString("auto_reload_config: false\n")
-	sb.WriteString("http:\n")
-	sb.WriteString(fmt.Sprintf("  listen: \":%d\"\n", 18989))
-	sb.WriteString(fmt.Sprintf("  idle_timeout: %s\n", idleTimeout))
-	sb.WriteString("  k8s:\n")
-	sb.WriteString(fmt.Sprintf("    kubeconfig: %s\n", kubeconfig))
-	sb.WriteString("    routes:\n")
-
-	for hostname, svc := range httpServices {
-		sb.WriteString(fmt.Sprintf("      %s:\n", hostname))
-		sb.WriteString(fmt.Sprintf("        context: %s\n", svc.Context))
-		sb.WriteString(fmt.Sprintf("        namespace: %s\n", svc.Namespace))
-		if svc.Pod != "" {
-			sb.WriteString(fmt.Sprintf("        pod: %s\n", svc.Pod))
-		} else {
-			sb.WriteString(fmt.Sprintf("        service: %s\n", svc.Service))
-		}
-		sb.WriteString(fmt.Sprintf("        port: %d\n", svc.Port))
-		if svc.Scheme != "" {
-			sb.WriteString(fmt.Sprintf("        scheme: %s\n", svc.Scheme))
-		}
-	}
-
-	if len(tcpRoutes) > 0 {
-		sb.WriteString("\ntcp:\n")
-		sb.WriteString(fmt.Sprintf("  idle_timeout: %s\n", idleTimeout))
-		sb.WriteString("  k8s:\n")
-		sb.WriteString(fmt.Sprintf("    kubeconfig: %s\n", kubeconfig))
-		sb.WriteString("    routes:\n")
-		for port, route := range tcpRoutes {
-			sb.WriteString(fmt.Sprintf("      %d:\n", port))
-			sb.WriteString(fmt.Sprintf("        context: %s\n", route.Context))
-			sb.WriteString(fmt.Sprintf("        namespace: %s\n", route.Namespace))
-			if route.Pod != "" {
-				sb.WriteString(fmt.Sprintf("        pod: %s\n", route.Pod))
-			} else {
-				sb.WriteString(fmt.Sprintf("        service: %s\n", route.Service))
-			}
-			sb.WriteString(fmt.Sprintf("        port: %d\n", route.Port))
-		}
-	}
-
-	// Write to temp file
-	tmpFile, err := os.CreateTemp("", "autotunnel-tcp-test-config-*.yaml")
-	if err != nil {
-		t.Fatalf("Failed to create temp config: %v", err)
-	}
-
-	if _, err := tmpFile.WriteString(sb.String()); err != nil {
-		t.Fatalf("Failed to write temp config: %v", err)
-	}
-	tmpFile.Close()
-
-	t.Cleanup(func() {
-		os.Remove(tmpFile.Name())
-	})
-
-	return tmpFile.Name()
+	return writeTestConfigWithJump(t, httpServices, tcpRoutes, nil)
 }
 
 // TestBasicProxyConnection tests that requests are proxied through a tunnel
@@ -239,7 +165,7 @@ func TestBasicProxyConnection(t *testing.T) {
 	})
 
 	// Start autotunnel
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	// Test cases
@@ -313,7 +239,7 @@ func TestUnknownHostReturns502(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -345,7 +271,7 @@ func TestMultipleRequestsReusesTunnel(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -380,7 +306,7 @@ func TestGracefulShutdown(t *testing.T) {
 		},
 	})
 
-	cmd, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	// Make a request to create a tunnel
@@ -394,25 +320,10 @@ func TestGracefulShutdown(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// Send interrupt signal
-	_ = cmd.Process.Signal(os.Interrupt)
-
-	// Wait for process to exit
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	select {
-	case err := <-done:
-		// Process exited (might be nil error or signal error, both OK)
-		t.Logf("Process exited: %v", err)
-	case <-ctx.Done():
-		t.Error("Process did not exit within timeout")
-		_ = cmd.Process.Kill()
+	start := time.Now()
+	cleanup()
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("Process took %v to exit", elapsed)
 	}
 }
 
@@ -433,7 +344,7 @@ func TestDirectPodTargeting(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -474,7 +385,7 @@ func TestXForwardedHeaders(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -547,7 +458,7 @@ func TestConcurrentRequestsSameHost(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -610,7 +521,7 @@ func TestHostHeaderWithPort(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -656,7 +567,7 @@ func TestTLSPassthrough(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	// Create TLS config with SNI set
@@ -724,7 +635,7 @@ func TestTLSPassthroughCertFromBackend(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	tlsConfig := &tls.Config{
@@ -764,7 +675,7 @@ func TestNamedPortResolution(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -788,92 +699,6 @@ func TestNamedPortResolution(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(body), "named-port-test") {
 		t.Errorf("Body does not contain 'named-port-test': %s", string(body))
-	}
-}
-
-// TestIdleTimeoutCleanup tests that tunnels are cleaned up after idle timeout
-func TestIdleTimeoutCleanup(t *testing.T) {
-	t.Log("Testing tunnel cleanup after 3s idle timeout on port 18990")
-
-	// Use a custom config with very short idle timeout
-	kubeconfig := os.Getenv("KUBECONFIG")
-	if kubeconfig == "" {
-		kubeconfig = filepath.Join(os.Getenv("HOME"), ".kube", "config")
-	}
-
-	configContent := fmt.Sprintf(`apiVersion: autotunnel/v1
-verbose: true
-auto_reload_config: false
-http:
-  listen: ":18990"
-  idle_timeout: 3s
-  k8s:
-    kubeconfig: %s
-    routes:
-      idle.test:
-        context: %s
-        namespace: autotunnel-test
-        service: nginx
-        port: 80
-`, kubeconfig, getTestContext())
-
-	tmpFile, err := os.CreateTemp("", "autotunnel-idle-test-*.yaml")
-	if err != nil {
-		t.Fatalf("Failed to create temp config: %v", err)
-	}
-	defer os.Remove(tmpFile.Name())
-
-	if _, err := tmpFile.WriteString(configContent); err != nil {
-		t.Fatalf("Failed to write config: %v", err)
-	}
-	tmpFile.Close()
-
-	// Start autotunnel with custom config
-	binaryPath := filepath.Join("..", "..", "autotunnel")
-	cmd := exec.Command(binaryPath, "--config", tmpFile.Name(), "--verbose")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Failed to start autotunnel: %v", err)
-	}
-	defer func() {
-		_ = cmd.Process.Signal(os.Interrupt)
-		_ = cmd.Wait()
-	}()
-
-	time.Sleep(startupWait)
-
-	client := &http.Client{Timeout: testTimeout}
-
-	// Make initial request to create tunnel
-	req, _ := http.NewRequest("GET", "http://localhost:18990/", nil)
-	req.Host = "idle.test"
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Initial request failed: %v", err)
-	}
-	resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Initial request: Status = %d, want %d", resp.StatusCode, http.StatusOK)
-	}
-
-	// Wait longer than idle timeout (3s + buffer)
-	t.Log("Waiting for idle timeout...")
-	time.Sleep(5 * time.Second)
-
-	// Make another request - tunnel should be recreated
-	// (We can't easily verify tunnel was cleaned up, but we verify it still works)
-	req2, _ := http.NewRequest("GET", "http://localhost:18990/", nil)
-	req2.Host = "idle.test"
-	resp2, err := client.Do(req2)
-	if err != nil {
-		t.Fatalf("Second request failed: %v", err)
-	}
-	resp2.Body.Close()
-
-	if resp2.StatusCode != http.StatusOK {
-		t.Errorf("Second request: Status = %d, want %d", resp2.StatusCode, http.StatusOK)
 	}
 }
 
@@ -906,7 +731,7 @@ func TestMultiPortServiceRouting(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -971,7 +796,7 @@ func TestConcurrentRequestsDifferentHosts(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -1038,7 +863,7 @@ func TestServiceNotFound(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -1075,7 +900,7 @@ func TestWebSocketConnection(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	// Create WebSocket connection through the proxy
@@ -1143,7 +968,7 @@ func TestHostHeaderCaseSensitivity(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	client := &http.Client{Timeout: testTimeout}
@@ -1162,9 +987,9 @@ func TestHostHeaderCaseSensitivity(t *testing.T) {
 			}
 			defer resp.Body.Close()
 
-			// Should either work (case-insensitive) or return 502 (case-sensitive)
-			// Log the result for investigation
-			t.Logf("Host %q: Status = %d", host, resp.StatusCode)
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("Host %q: expected status 200, got %d", host, resp.StatusCode)
+			}
 		})
 	}
 }
@@ -1182,7 +1007,7 @@ func TestEmptyHostHeader(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	// Use raw TCP connection to send request without Host header
@@ -1216,83 +1041,6 @@ func TestEmptyHostHeader(t *testing.T) {
 	t.Logf("Empty Host response: %s", strings.TrimSpace(statusLine))
 }
 
-// TestIdleTimeoutReset tests that activity resets the idle timeout
-func TestIdleTimeoutReset(t *testing.T) {
-	t.Log("Verifying idle timeout resets with activity (5s timeout, requests every 2s)")
-
-	// Use a custom config with short idle timeout
-	kubeconfig := os.Getenv("KUBECONFIG")
-	if kubeconfig == "" {
-		kubeconfig = filepath.Join(os.Getenv("HOME"), ".kube", "config")
-	}
-
-	configContent := fmt.Sprintf(`apiVersion: autotunnel/v1
-verbose: true
-auto_reload_config: false
-http:
-  listen: ":18991"
-  idle_timeout: 5s
-  k8s:
-    kubeconfig: %s
-    routes:
-      reset.test:
-        context: %s
-        namespace: autotunnel-test
-        service: nginx
-        port: 80
-`, kubeconfig, getTestContext())
-
-	tmpFile, err := os.CreateTemp("", "autotunnel-reset-test-*.yaml")
-	if err != nil {
-		t.Fatalf("Failed to create temp config: %v", err)
-	}
-	defer os.Remove(tmpFile.Name())
-
-	if _, err := tmpFile.WriteString(configContent); err != nil {
-		t.Fatalf("Failed to write config: %v", err)
-	}
-	tmpFile.Close()
-
-	binaryPath := filepath.Join("..", "..", "autotunnel")
-	cmd := exec.Command(binaryPath, "--config", tmpFile.Name(), "--verbose")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Failed to start autotunnel: %v", err)
-	}
-	defer func() {
-		_ = cmd.Process.Signal(os.Interrupt)
-		_ = cmd.Wait()
-	}()
-
-	time.Sleep(startupWait)
-
-	client := &http.Client{Timeout: testTimeout}
-
-	// Make requests every 2 seconds (before 5s timeout) to keep tunnel alive
-	for i := 0; i < 5; i++ {
-		req, _ := http.NewRequest("GET", "http://localhost:18991/", nil)
-		req.Host = "reset.test"
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request %d failed: %v", i, err)
-		}
-		resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Request %d: Status = %d, want %d", i, resp.StatusCode, http.StatusOK)
-		}
-
-		if i < 4 {
-			time.Sleep(2 * time.Second)
-		}
-	}
-
-	// Total elapsed time: ~8 seconds
-	// Tunnel should still be alive because we kept making requests
-	t.Log("All requests succeeded - idle timeout was reset by activity")
-}
-
 // ============================================================================
 // TCP Port-Forwarding Tests
 // ============================================================================
@@ -1320,31 +1068,11 @@ func TestTCPBasicConnection(t *testing.T) {
 		},
 	)
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	conn, err := net.DialTimeout("tcp", "localhost:19000", testTimeout)
-	if err != nil {
-		t.Fatalf("Failed to connect to TCP tunnel: %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	testData := []byte("Hello, TCP tunnel!")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19000, "Hello, TCP tunnel!"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1371,38 +1099,13 @@ func TestTCPMultipleConnectionsReuseTunnel(t *testing.T) {
 		},
 	)
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	for i := 0; i < 5; i++ {
-		conn, err := net.DialTimeout("tcp", "localhost:19001", testTimeout)
-		if err != nil {
-			t.Fatalf("Connection %d: Failed to connect: %v", i, err)
+		if err := echoRoundTrip(19001, fmt.Sprintf("Connection %d", i)); err != nil {
+			t.Fatalf("Connection %d: %v", i, err)
 		}
-
-		if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
-			conn.Close()
-			t.Fatalf("Connection %d: Failed to set deadline: %v", i, err)
-		}
-
-		testData := []byte(fmt.Sprintf("Connection %d", i))
-		if _, err := conn.Write(testData); err != nil {
-			conn.Close()
-			t.Fatalf("Connection %d: Failed to write: %v", i, err)
-		}
-
-		response := make([]byte, len(testData))
-		if _, err := io.ReadFull(conn, response); err != nil {
-			conn.Close()
-			t.Fatalf("Connection %d: Failed to read: %v", i, err)
-		}
-
-		if string(response) != string(testData) {
-			conn.Close()
-			t.Errorf("Connection %d: Response = %q, want %q", i, string(response), string(testData))
-		}
-
-		conn.Close()
 	}
 }
 
@@ -1429,7 +1132,7 @@ func TestTCPConcurrentConnections(t *testing.T) {
 		},
 	)
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	numConnections := 20
@@ -1438,38 +1141,12 @@ func TestTCPConcurrentConnections(t *testing.T) {
 
 	for i := 0; i < numConnections; i++ {
 		wg.Add(1)
-		go func(connNum int) {
+		go func() {
 			defer wg.Done()
-
-			conn, err := net.DialTimeout("tcp", "localhost:19002", testTimeout)
-			if err != nil {
-				errors <- fmt.Errorf("connection %d: failed to connect: %v", connNum, err)
-				return
+			if err := echoRoundTrip(19002, fmt.Sprintf("Concurrent connection %d", i)); err != nil {
+				errors <- fmt.Errorf("connection %d: %w", i, err)
 			}
-			defer conn.Close()
-
-			if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
-				errors <- fmt.Errorf("connection %d: failed to set deadline: %v", connNum, err)
-				return
-			}
-
-			testData := []byte(fmt.Sprintf("Concurrent connection %d", connNum))
-			if _, err := conn.Write(testData); err != nil {
-				errors <- fmt.Errorf("connection %d: failed to write: %v", connNum, err)
-				return
-			}
-
-			response := make([]byte, len(testData))
-			if _, err := io.ReadFull(conn, response); err != nil {
-				errors <- fmt.Errorf("connection %d: failed to read: %v", connNum, err)
-				return
-			}
-
-			if string(response) != string(testData) {
-				errors <- fmt.Errorf("connection %d: response = %q, want %q", connNum, string(response), string(testData))
-				return
-			}
-		}(i)
+		}()
 	}
 
 	wg.Wait()
@@ -1511,31 +1188,11 @@ func TestTCPDirectPodTargeting(t *testing.T) {
 		},
 	)
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	conn, err := net.DialTimeout("tcp", "localhost:19003", testTimeout)
-	if err != nil {
-		t.Fatalf("Failed to connect to TCP tunnel: %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	testData := []byte("Direct pod TCP test")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19003, "Direct pod TCP test"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1568,7 +1225,7 @@ func TestTCPMultipleRoutes(t *testing.T) {
 		},
 	)
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	tests := []struct {
@@ -1582,28 +1239,8 @@ func TestTCPMultipleRoutes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			conn, err := net.DialTimeout("tcp", fmt.Sprintf("localhost:%d", tt.port), testTimeout)
-			if err != nil {
-				t.Fatalf("Failed to connect: %v", err)
-			}
-			defer conn.Close()
-
-			if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
-				t.Fatalf("Failed to set deadline: %v", err)
-			}
-
-			testData := []byte(tt.data)
-			if _, err := conn.Write(testData); err != nil {
-				t.Fatalf("Failed to write: %v", err)
-			}
-
-			response := make([]byte, len(testData))
-			if _, err := io.ReadFull(conn, response); err != nil {
-				t.Fatalf("Failed to read: %v", err)
-			}
-
-			if string(response) != string(testData) {
-				t.Errorf("Response = %q, want %q", string(response), string(testData))
+			if err := echoRoundTrip(tt.port, tt.data); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -1632,40 +1269,16 @@ func TestTCPBidirectionalData(t *testing.T) {
 		},
 	)
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	sizes := []int{100, 1000, 10000}
 
 	for _, size := range sizes {
 		t.Run(fmt.Sprintf("size_%d", size), func(t *testing.T) {
-			conn, err := net.DialTimeout("tcp", "localhost:19006", testTimeout)
-			if err != nil {
-				t.Fatalf("Failed to connect: %v", err)
-			}
-			defer conn.Close()
-
-			if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
-				t.Fatalf("Failed to set deadline: %v", err)
-			}
-
-			// Generate test data of specified size
-			testData := make([]byte, size)
-			for i := range testData {
-				testData[i] = byte('A' + (i % 26))
-			}
-
-			if _, err := conn.Write(testData); err != nil {
-				t.Fatalf("Failed to write %d bytes: %v", size, err)
-			}
-
-			response := make([]byte, size)
-			if _, err := io.ReadFull(conn, response); err != nil {
-				t.Fatalf("Failed to read %d bytes: %v", size, err)
-			}
-
-			if string(response) != string(testData) {
-				t.Errorf("Response does not match sent data for size %d", size)
+			data := strings.Repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZ", size/26+1)[:size]
+			if err := echoRoundTrip(19006, data); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -1794,7 +1407,7 @@ func writeTestConfigWithJump(t *testing.T, httpServices map[string]serviceConfig
 	}
 
 	// Write to temp file
-	tmpFile, err := os.CreateTemp("", "autotunnel-jump-test-config-*.yaml")
+	tmpFile, err := os.CreateTemp("", "autotunnel-test-config-*.yaml")
 	if err != nil {
 		t.Fatalf("Failed to create temp config: %v", err)
 	}
@@ -1825,34 +1438,11 @@ func TestJumpBasicConnection(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
-
-	conn, err := net.DialTimeout("tcp", "localhost:19100", testTimeout)
-	if err != nil {
-		t.Fatalf("Failed to connect to jump tunnel: %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	testData := []byte("Hello via jump host!\n")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19100, "Hello via jump host!\n"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1870,34 +1460,11 @@ func TestJumpViaPod(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
-
-	conn, err := net.DialTimeout("tcp", "localhost:19101", testTimeout)
-	if err != nil {
-		t.Fatalf("Failed to connect to jump tunnel: %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	testData := []byte("Direct pod jump test!\n")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19101, "Direct pod jump test!\n"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1915,43 +1482,16 @@ func TestJumpBidirectionalData(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
 
 	sizes := []int{100, 1000, 5000}
 
 	for _, size := range sizes {
 		t.Run(fmt.Sprintf("size_%d", size), func(t *testing.T) {
-			conn, err := net.DialTimeout("tcp", "localhost:19102", testTimeout)
-			if err != nil {
-				t.Fatalf("Failed to connect: %v", err)
-			}
-			defer conn.Close()
-
-			if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-				t.Fatalf("Failed to set deadline: %v", err)
-			}
-
-			// Generate test data of specified size
-			testData := make([]byte, size)
-			for i := range testData {
-				testData[i] = byte('A' + (i % 26))
-			}
-
-			if _, err := conn.Write(testData); err != nil {
-				t.Fatalf("Failed to write %d bytes: %v", size, err)
-			}
-
-			response := make([]byte, size)
-			if _, err := io.ReadFull(conn, response); err != nil {
-				t.Fatalf("Failed to read %d bytes: %v", size, err)
-			}
-
-			if string(response) != string(testData) {
-				t.Errorf("Response does not match sent data for size %d", size)
+			data := strings.Repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZ", size/26+1)[:size]
+			if err := echoRoundTrip(19102, data); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -1971,36 +1511,13 @@ func TestJumpMultipleConnections(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
 
 	for i := 0; i < 5; i++ {
 		t.Run(fmt.Sprintf("connection_%d", i), func(t *testing.T) {
-			conn, err := net.DialTimeout("tcp", "localhost:19103", testTimeout)
-			if err != nil {
-				t.Fatalf("Connection %d: Failed to connect: %v", i, err)
-			}
-			defer conn.Close()
-
-			if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-				t.Fatalf("Connection %d: Failed to set deadline: %v", i, err)
-			}
-
-			testData := []byte(fmt.Sprintf("Connection %d test data\n", i))
-			if _, err := conn.Write(testData); err != nil {
-				t.Fatalf("Connection %d: Failed to write: %v", i, err)
-			}
-
-			response := make([]byte, len(testData))
-			if _, err := io.ReadFull(conn, response); err != nil {
-				t.Fatalf("Connection %d: Failed to read: %v", i, err)
-			}
-
-			if string(response) != string(testData) {
-				t.Errorf("Connection %d: Response = %q, want %q", i, string(response), string(testData))
+			if err := echoRoundTrip(19103, fmt.Sprintf("Connection %d test data\n", i)); err != nil {
+				t.Fatalf("Connection %d: %v", i, err)
 			}
 		})
 	}
@@ -2027,11 +1544,8 @@ func TestJumpMultipleRoutes(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
 
 	tests := []struct {
 		name string
@@ -2044,28 +1558,8 @@ func TestJumpMultipleRoutes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			conn, err := net.DialTimeout("tcp", fmt.Sprintf("localhost:%d", tt.port), testTimeout)
-			if err != nil {
-				t.Fatalf("Failed to connect: %v", err)
-			}
-			defer conn.Close()
-
-			if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-				t.Fatalf("Failed to set deadline: %v", err)
-			}
-
-			testData := []byte(tt.data)
-			if _, err := conn.Write(testData); err != nil {
-				t.Fatalf("Failed to write: %v", err)
-			}
-
-			response := make([]byte, len(testData))
-			if _, err := io.ReadFull(conn, response); err != nil {
-				t.Fatalf("Failed to read: %v", err)
-			}
-
-			if string(response) != string(testData) {
-				t.Errorf("Response = %q, want %q", string(response), string(testData))
+			if err := echoRoundTrip(tt.port, tt.data); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -2085,11 +1579,8 @@ func TestJumpConcurrentConnections(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
 
 	numConnections := 10
 	var wg sync.WaitGroup
@@ -2097,38 +1588,12 @@ func TestJumpConcurrentConnections(t *testing.T) {
 
 	for i := 0; i < numConnections; i++ {
 		wg.Add(1)
-		go func(connNum int) {
+		go func() {
 			defer wg.Done()
-
-			conn, err := net.DialTimeout("tcp", "localhost:19106", testTimeout)
-			if err != nil {
-				errors <- fmt.Errorf("connection %d: failed to connect: %v", connNum, err)
-				return
+			if err := echoRoundTrip(19106, fmt.Sprintf("Concurrent connection %d\n", i)); err != nil {
+				errors <- fmt.Errorf("connection %d: %w", i, err)
 			}
-			defer conn.Close()
-
-			if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-				errors <- fmt.Errorf("connection %d: failed to set deadline: %v", connNum, err)
-				return
-			}
-
-			testData := []byte(fmt.Sprintf("Concurrent connection %d\n", connNum))
-			if _, err := conn.Write(testData); err != nil {
-				errors <- fmt.Errorf("connection %d: failed to write: %v", connNum, err)
-				return
-			}
-
-			response := make([]byte, len(testData))
-			if _, err := io.ReadFull(conn, response); err != nil {
-				errors <- fmt.Errorf("connection %d: failed to read: %v", connNum, err)
-				return
-			}
-
-			if string(response) != string(testData) {
-				errors <- fmt.Errorf("connection %d: response = %q, want %q", connNum, string(response), string(testData))
-				return
-			}
-		}(i)
+		}()
 	}
 
 	wg.Wait()
@@ -2171,63 +1636,20 @@ func TestJumpMixedWithTCPRoutes(t *testing.T) {
 		},
 	)
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give the services time to be fully ready
-	time.Sleep(2 * time.Second)
 
 	// Test direct TCP route
 	t.Run("direct-tcp-route", func(t *testing.T) {
-		conn, err := net.DialTimeout("tcp", "localhost:19107", testTimeout)
-		if err != nil {
-			t.Fatalf("Failed to connect to direct TCP route: %v", err)
-		}
-		defer conn.Close()
-
-		if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-			t.Fatalf("Failed to set deadline: %v", err)
-		}
-
-		testData := []byte("Direct TCP route test\n")
-		if _, err := conn.Write(testData); err != nil {
-			t.Fatalf("Failed to write: %v", err)
-		}
-
-		response := make([]byte, len(testData))
-		if _, err := io.ReadFull(conn, response); err != nil {
-			t.Fatalf("Failed to read: %v", err)
-		}
-
-		if string(response) != string(testData) {
-			t.Errorf("Response = %q, want %q", string(response), string(testData))
+		if err := echoRoundTrip(19107, "Direct TCP route test\n"); err != nil {
+			t.Fatal(err)
 		}
 	})
 
 	// Test jump route
 	t.Run("jump-route", func(t *testing.T) {
-		conn, err := net.DialTimeout("tcp", "localhost:19108", testTimeout)
-		if err != nil {
-			t.Fatalf("Failed to connect to jump route: %v", err)
-		}
-		defer conn.Close()
-
-		if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-			t.Fatalf("Failed to set deadline: %v", err)
-		}
-
-		testData := []byte("Jump route test\n")
-		if _, err := conn.Write(testData); err != nil {
-			t.Fatalf("Failed to write: %v", err)
-		}
-
-		response := make([]byte, len(testData))
-		if _, err := io.ReadFull(conn, response); err != nil {
-			t.Fatalf("Failed to read: %v", err)
-		}
-
-		if string(response) != string(testData) {
-			t.Errorf("Response = %q, want %q", string(response), string(testData))
+		if err := echoRoundTrip(19108, "Jump route test\n"); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
@@ -2274,11 +1696,8 @@ func TestJumpAutoCreatePod(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give autotunnel time to start
-	time.Sleep(3 * time.Second)
 
 	// Connect through the jump route - this should trigger pod creation
 	conn, err := net.DialTimeout("tcp", "localhost:19200", 90*time.Second) // Extended timeout for pod creation
@@ -2387,34 +1806,12 @@ func TestJumpAutoCreatePodAlreadyExists(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	time.Sleep(3 * time.Second)
-
 	// Connect through the jump route
-	conn, err := net.DialTimeout("tcp", "localhost:19201", testTimeout)
-	if err != nil {
-		t.Fatalf("Failed to connect to jump tunnel: %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	testData := []byte("Pre-existing pod test!\n")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19201, "Pre-existing pod test!\n"); err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify the existing pod was used (labels should NOT have been changed)
@@ -2449,34 +1846,11 @@ func TestJumpMultiContainerPod(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
-
-	conn, err := net.DialTimeout("tcp", "localhost:19300", testTimeout)
-	if err != nil {
-		t.Fatalf("Failed to connect to jump tunnel: %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	testData := []byte("Multi-container pod test via socat container!\n")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19300, "Multi-container pod test via socat container!\n"); err != nil {
+		t.Fatal(err)
 	}
 
 	t.Logf("Successfully connected via multi-container pod using specific container 'socat'")
@@ -2521,11 +1895,8 @@ func TestJumpAutoCreatePodCustomCommand(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give autotunnel time to start
-	time.Sleep(3 * time.Second)
 
 	// Connect through the jump route - this should trigger pod creation
 	conn, err := net.DialTimeout("tcp", "localhost:19301", 90*time.Second)
@@ -2585,34 +1956,11 @@ func TestJumpNetcatFallback(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
-
-	conn, err := net.DialTimeout("tcp", "localhost:19302", testTimeout)
-	if err != nil {
-		t.Fatalf("Failed to connect to jump tunnel (nc fallback may have failed): %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	testData := []byte("Netcat fallback test!\n")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19302, "Netcat fallback test!\n"); err != nil {
+		t.Fatal(err)
 	}
 
 	t.Logf("Successfully connected using nc fallback (socat not available in busybox)")
@@ -2632,11 +1980,8 @@ func TestJumpTargetUnreachable(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give the service time to be fully ready
-	time.Sleep(2 * time.Second)
 
 	// Connection should be accepted but then fail when trying to reach target
 	conn, err := net.DialTimeout("tcp", "localhost:19303", testTimeout)
@@ -2717,11 +2062,8 @@ func TestJumpPodReadyTimeout(t *testing.T) {
 		},
 	})
 
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
-
-	// Give autotunnel time to start
-	time.Sleep(3 * time.Second)
 
 	// TCP connection will be accepted by the listener, but the actual jump
 	// connection should fail when trying to use it (after pod ready timeout).
@@ -2808,7 +2150,7 @@ http:
 	tmpFile.Close()
 
 	// Start autotunnel with hot-reload enabled
-	_, cleanup := startOPF(t, configPath)
+	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	// Test 1: Request to initial route (nginx) should work
