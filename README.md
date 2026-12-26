@@ -57,7 +57,7 @@ tail -f $(brew --prefix)/var/log/autotunnel.log
 brew services stop autotunnel       # Stop the service
 brew services info autotunnel       # Show information about the service
 brew services restart autotunnel    # Restart the service
-brew services uninstall autotunnel  # Uninstall the service
+brew uninstall autotunnel           # Uninstall autotunnel
 brew services list                  # Check status
 ```
 
@@ -376,6 +376,8 @@ Set under `http.k8s`. Dynamic routing stays off until `dynamic_host` is set; rea
 
 A dynamic hostname must use valid Kubernetes names in lowercase and a plain port number: `nginx-080` is not an alias for `nginx-80`.
 
+An `http://` request to a dynamic hostname always reaches the target over plain HTTP. For a target that speaks HTTPS, use `https://`, or a static route with `scheme: https`.
+
 ### TCP Route Options
 
 Direct port-forward to K8s services/pods. Each route requires either `service` or `pod`:
@@ -459,7 +461,7 @@ For custom hostnames, add entries to `/etc/hosts`:
 
 ## Security Note
 
-**autotunnel has no authentication.** Any process on your machine and any web page in your browser that can reach the listen port acts with your kubeconfig credentials. RBAC does not limit this, because your RBAC access is exactly what is being lent out. Keep `http.listen` on a loopback address, and use caution with contexts that reach production.
+**autotunnel has no authentication.** Any process on your machine and any web page in your browser that can reach the listen port acts with your kubeconfig credentials. RBAC does not limit this, because your RBAC access is exactly what is being lent out. Keep `http.listen` on a loopback address (autotunnel logs a warning when it is not), and use caution with contexts that reach production.
 
 **Static routes** reach only what you listed, and you configured them deliberately. They get none of the checks below: a page can send them requests, the same exposure as a port opened by `kubectl port-forward`.
 
@@ -482,6 +484,7 @@ These checks do not cover everything:
 
 * **Local processes.** curl and scripts send neither header and pass. Only `dynamic_contexts`, or leaving dynamic routing off, limits them.
 * **Links and redirects.** Another page can still navigate your browser to a dynamic hostname with GET. That opens a tunnel and runs whatever the backend does on that GET.
+* **The tunnel's own port.** While a tunnel is open, it also listens on a random loopback port. Requests sent straight to that port skip these checks, the same exposure as `kubectl port-forward`.
 * **HTTPS.** TLS passthrough never sees the request or response, so only `dynamic_contexts` applies.
 * **Other hostnames.** Browsers send `Sec-Fetch-*` only to HTTPS and localhost-style hosts. With a `dynamic_host` such as `lvh.me` over plain HTTP, only the `Origin` check runs, and a cross-site GET such as an image does not carry `Origin`.
 * **Cookies set from script.** All dynamic hostnames share one site, so a page on one can still set cookies for the others with `document.cookie`. Static routes on separate `*.localhost` names do not share a site.

@@ -67,7 +67,10 @@ func TestPeekConn_IsTLS(t *testing.T) {
 
 			// Create peekConn and test
 			pc := newPeekConn(server)
-			result := pc.isTLS()
+			result, err := pc.isTLS()
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			if result != tt.expected {
 				t.Errorf("isTLS() = %v, expected %v", result, tt.expected)
@@ -187,8 +190,8 @@ func TestMuxListener_ProtocolDetection(t *testing.T) {
 
 		// Wrap and check
 		pc := newPeekConn(accepted)
-		if pc.isTLS() {
-			t.Error("HTTP connection incorrectly detected as TLS")
+		if isTLS, err := pc.isTLS(); isTLS || err != nil {
+			t.Errorf("isTLS() = %v, %v for an HTTP connection", isTLS, err)
 		}
 	})
 }

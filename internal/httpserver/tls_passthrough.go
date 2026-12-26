@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/atas/autotunnel/internal/netutil"
@@ -45,7 +46,8 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 		log.Printf("[tls] [%s] New connection", sni)
 	}
 
-	tunnel, err := s.manager.GetOrCreateTunnel(sni, "https")
+	getTunnel := func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(sni) }
+	tunnel, err := getTunnel()
 	if err != nil {
 		log.Printf("[tls] [%s] Error: %v", sni, err)
 		s.sendTLSErrorPage(conn.Conn, hello, sni, tlsErrorRouteNotFound, fmt.Sprintf("No service configured for host: %s", sni))
@@ -54,26 +56,12 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 	tunnel.Acquire()
 	defer func() { tunnel.Release() }() // the tunnel in use when it returns
 
-	if !tunnel.IsRunning() {
-		ctx, cancel := context.WithTimeout(context.Background(), TLSTunnelStartTimeout)
-		err := tunnel.Start(ctx)
-		if errors.Is(err, tunnelmgr.ErrTunnelFailed) {
-			// Another connection saw it fail after we got it, and the manager has a replacement
-			var next tunnelmgr.TunnelHandle
-			if next, err = s.manager.GetOrCreateTunnel(sni, "https"); err == nil {
-				tunnel.Release()
-				tunnel = next
-				tunnel.Acquire()
-				err = tunnel.Start(ctx)
-			}
-		}
-		if err != nil {
-			cancel()
-			log.Printf("[tls] [%s] Failed to start tunnel: %v", sni, err)
-			s.sendTLSErrorPage(conn.Conn, hello, sni, tlsErrorTunnelStartup, fmt.Sprintf("Failed to start tunnel: %v", err))
-			return
-		}
-		cancel()
+	startCtx, cancel := context.WithTimeout(s.ctx, TLSTunnelStartTimeout)
+	defer cancel()
+	if tunnel, err = tunnelmgr.StartTunnel(startCtx, tunnel, getTunnel); err != nil {
+		log.Printf("[tls] [%s] Failed to start tunnel: %v", sni, err)
+		s.sendTLSErrorPage(conn.Conn, hello, sni, tlsErrorTunnelStartup, fmt.Sprintf("Failed to start tunnel: %v", err))
+		return
 	}
 
 	tunnel.Touch()
@@ -231,7 +219,12 @@ func findSNIInExtensions(extensions []byte, extLen int) (string, error) {
 			if len(extData) < 5+nameLen {
 				return "", fmt.Errorf("SNI name truncated")
 			}
-			return string(extData[5 : 5+nameLen]), nil
+			name := string(extData[5 : 5+nameLen])
+			// The name ends up in logs and in the error certificate
+			if name == "" || len(name) > 255 || strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
+				return "", fmt.Errorf("SNI name is not a valid hostname")
+			}
+			return name, nil
 		}
 
 		pos += thisExtLen

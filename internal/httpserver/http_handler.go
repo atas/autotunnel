@@ -1,7 +1,6 @@
 package httpserver
 
 import (
-	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -11,25 +10,31 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
 
-// httpsBackendTransport is shared by all requests to scheme: https backends, so
-// connections are pooled and closed when idle. It speaks HTTP/1.1 to the backend,
-// because a custom TLS config turns off Transport's automatic HTTP/2.
-var httpsBackendTransport = &http.Transport{
+// backendTransport is shared by all requests, so connections are pooled and closed when
+// idle. It speaks HTTP/1.1 to the backend, because a custom TLS config turns off
+// Transport's automatic HTTP/2.
+var backendTransport = &http.Transport{
 	TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	IdleConnTimeout: HTTPSBackendIdleConnTimeout,
+	IdleConnTimeout: BackendIdleConnTimeout,
+	// Browsers open several connections per host, and each new one to the backend costs
+	// round trips to the cluster. Go keeps only 2 by default.
+	MaxIdleConnsPerHost: 32,
+	// As in http.DefaultTransport: let the backend refuse an upload before it is sent
+	ExpectContinueTimeout: time.Second,
 }
 
 // isDynamicHost reports whether host resolves through dynamic routing. Static
 // routes take priority, as they do in the manager.
 func (s *Server) isDynamicHost(host string) bool {
-	if _, static := s.config.HTTP.K8s.Routes[host]; static {
+	if _, static := s.config.HTTPRoute(host); static {
 		return false
 	}
-	_, dynamic := tunnelmgr.ParseDynamicHostname(host, s.config.HTTP.K8s.DynamicHost, "http")
+	_, dynamic := tunnelmgr.ParseDynamicHostname(host, s.config.HTTP.K8s.DynamicHost)
 	return dynamic
 }
 
@@ -83,7 +88,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.config.Verbose {
-		log.Printf("[http] [%s] %s %s", host, r.Method, r.URL.Path)
+		log.Printf("[http] [%s] %s %s", host, r.Method, r.URL.EscapedPath())
 	}
 
 	// WebSocket upgrades arrive here like any other request
@@ -94,14 +99,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tunnel, err := s.manager.GetOrCreateTunnel(host, "http")
+	getTunnel := func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(host) }
+	tunnel, err := getTunnel()
 	if err != nil {
 		log.Printf("[http] [%s] Error: %v", host, err)
 		http.Error(w, fmt.Sprintf("No service configured for host: %s", host), http.StatusBadGateway)
 		return
 	}
 
-	if tunnel, err = s.startTunnel(r.Context(), host, tunnel); err != nil {
+	tunnel.Acquire()
+	defer func() { tunnel.Release() }() // the tunnel in use when it returns
+
+	if tunnel, err = tunnelmgr.StartTunnel(r.Context(), tunnel, getTunnel); err != nil {
 		log.Printf("[http] [%s] Failed to start tunnel: %v", host, err)
 		http.Error(w, fmt.Sprintf("Failed to start tunnel: %v", err), http.StatusBadGateway)
 		return
@@ -140,14 +149,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[http] [%s] Retrying", host)
 
-	tunnel, err = s.manager.GetOrCreateTunnel(host, "http")
+	next, err := getTunnel()
 	if err != nil {
 		log.Printf("[http] [%s] Retry error: %v", host, err)
 		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %v", host, proxyErr), http.StatusBadGateway)
 		return
 	}
 
-	if tunnel, err = s.startTunnel(r.Context(), host, tunnel); err != nil {
+	tunnel.Release()
+	tunnel = next
+	tunnel.Acquire()
+
+	if tunnel, err = tunnelmgr.StartTunnel(r.Context(), tunnel, getTunnel); err != nil {
 		log.Printf("[http] [%s] Retry failed to start tunnel: %v", host, err)
 		http.Error(w, fmt.Sprintf("Failed to start tunnel: %v", err), http.StatusBadGateway)
 		return
@@ -181,21 +194,6 @@ func isSafeToRepeat(r *http.Request) bool {
 	return false
 }
 
-// startTunnel starts tun unless it is running. If another request saw it fail after the
-// manager handed it out, the manager has a replacement, which is started instead.
-func (s *Server) startTunnel(ctx context.Context, host string, tun tunnelmgr.TunnelHandle) (tunnelmgr.TunnelHandle, error) {
-	if tun.IsRunning() {
-		return tun, nil
-	}
-	err := tun.Start(ctx)
-	if errors.Is(err, tunnelmgr.ErrTunnelFailed) {
-		if tun, err = s.manager.GetOrCreateTunnel(host, "http"); err == nil {
-			err = tun.Start(ctx)
-		}
-	}
-	return tun, err
-}
-
 // proxyRequest forwards the HTTP request to the tunnel's local port.
 // Returns a non-nil error if the proxy got no response from the backend, in which
 // case nothing was written to the client and the caller must respond.
@@ -217,14 +215,11 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, host strin
 			pr.SetXForwarded()
 			pr.Out.Header.Set("X-Forwarded-Proto", scheme)
 		},
+		Transport: backendTransport,
 	}
 
 	if s.isDynamicHost(host) {
 		proxy.ModifyResponse = stripCookieDomains
-	}
-
-	if scheme == "https" {
-		proxy.Transport = httpsBackendTransport
 	}
 
 	var proxyErr error
@@ -234,8 +229,6 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, host strin
 		// whether to retry or report the error.
 	}
 
-	tun.Acquire()
-	defer tun.Release()
 	proxy.ServeHTTP(w, r)
 
 	return proxyErr

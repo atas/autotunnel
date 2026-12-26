@@ -11,7 +11,10 @@ import (
 // ParseDynamicHostname extracts k8s routing info from specially formatted hostnames.
 // Format: {name}-{port}.{svc|pod}.{namespace}.ns.{context}.cx.{suffix}
 // e.g. argocd-server-443.svc.argocd.ns.microk8s.cx.k8s.localhost
-func ParseDynamicHostname(hostname, dynamicHost, scheme string) (*config.K8sRouteConfig, bool) {
+//
+// The scheme is always http. It says how to proxy an HTTP request, which TLS passthrough
+// does not do, and both share the tunnel, so it can't depend on which came first.
+func ParseDynamicHostname(hostname, dynamicHost string) (*config.K8sRouteConfig, bool) {
 	if dynamicHost == "" {
 		return nil, false
 	}
@@ -84,7 +87,7 @@ func ParseDynamicHostname(hostname, dynamicHost, scheme string) (*config.K8sRout
 	}
 
 	// Context names come from kubeconfig and need not be DNS names (gke_proj_zone_cluster),
-	// but no real one needs control characters, which SNI can carry into the logs.
+	// but no real one needs control characters.
 	if strings.ContainsFunc(context, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
 		return nil, false
 	}
@@ -93,7 +96,7 @@ func ParseDynamicHostname(hostname, dynamicHost, scheme string) (*config.K8sRout
 		Context:   context,
 		Namespace: namespace,
 		Port:      port,
-		Scheme:    scheme,
+		Scheme:    "http",
 	}
 
 	if isService {

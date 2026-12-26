@@ -25,7 +25,7 @@ type mockTunnel struct {
 	touchCalled bool
 }
 
-func (m *mockTunnel) IsRunning() bool              { return m.running }
+func (m *mockTunnel) IsRunning() bool { return m.running }
 func (m *mockTunnel) Start(ctx context.Context) error {
 	m.startCalled = true
 	if m.startErr != nil {
@@ -34,53 +34,49 @@ func (m *mockTunnel) Start(ctx context.Context) error {
 	m.running = true
 	return nil
 }
-func (m *mockTunnel) Stop()                        {}
-func (m *mockTunnel) LocalPort() int               { return m.localPort }
+func (m *mockTunnel) Stop()          {}
+func (m *mockTunnel) LocalPort() int { return m.localPort }
 func (m *mockTunnel) Scheme() string {
 	if m.scheme == "" {
 		return "http"
 	}
 	return m.scheme
 }
-func (m *mockTunnel) Touch()                       { m.touchCalled = true }
-func (m *mockTunnel) IdleDuration() time.Duration  { return 0 }
-func (m *mockTunnel) State() tunnel.State          { return tunnel.StateRunning }
-func (m *mockTunnel) LastError() error             { return nil }
-func (m *mockTunnel) Hostname() string             { return "mock.localhost" }
-func (m *mockTunnel) MarkFailed(err error)         { m.running = false }
+func (m *mockTunnel) Touch()                      { m.touchCalled = true }
+func (m *mockTunnel) IdleDuration() time.Duration { return 0 }
+func (m *mockTunnel) State() tunnel.State         { return tunnel.StateRunning }
+func (m *mockTunnel) MarkFailed(err error)        { m.running = false }
 
 // retryMockTunnel is a mock tunnel that can simulate a dead port-forward.
 // On the first request it points to a dead port; after MarkFailed + recreation
 // it points to a working backend.
 type retryMockTunnel struct {
-	running       bool
-	localPort     int
-	scheme        string
-	startCalled   bool
-	touchCalled   bool
-	markedFailed  bool
-	failedErr     error
+	running      bool
+	localPort    int
+	scheme       string
+	startCalled  bool
+	touchCalled  bool
+	markedFailed bool
+	failedErr    error
 }
 
-func (m *retryMockTunnel) IsRunning() bool              { return m.running }
+func (m *retryMockTunnel) IsRunning() bool { return m.running }
 func (m *retryMockTunnel) Start(ctx context.Context) error {
 	m.startCalled = true
 	m.running = true
 	return nil
 }
-func (m *retryMockTunnel) Stop()                        {}
-func (m *retryMockTunnel) LocalPort() int               { return m.localPort }
+func (m *retryMockTunnel) Stop()          {}
+func (m *retryMockTunnel) LocalPort() int { return m.localPort }
 func (m *retryMockTunnel) Scheme() string {
 	if m.scheme == "" {
 		return "http"
 	}
 	return m.scheme
 }
-func (m *retryMockTunnel) Touch()                       { m.touchCalled = true }
-func (m *retryMockTunnel) IdleDuration() time.Duration  { return 0 }
-func (m *retryMockTunnel) State() tunnel.State          { return tunnel.StateRunning }
-func (m *retryMockTunnel) LastError() error             { return m.failedErr }
-func (m *retryMockTunnel) Hostname() string             { return "mock.localhost" }
+func (m *retryMockTunnel) Touch()                      { m.touchCalled = true }
+func (m *retryMockTunnel) IdleDuration() time.Duration { return 0 }
+func (m *retryMockTunnel) State() tunnel.State         { return tunnel.StateRunning }
 func (m *retryMockTunnel) MarkFailed(err error) {
 	m.markedFailed = true
 	m.failedErr = err
@@ -89,27 +85,25 @@ func (m *retryMockTunnel) MarkFailed(err error) {
 
 // mockManager implements Manager interface for testing
 type mockManager struct {
-	tunnel      tunnelmgr.TunnelHandle
-	err         error
-	getCalls    []string
-	getSchemes  []string
+	tunnel   tunnelmgr.TunnelHandle
+	err      error
+	getCalls []string
 }
 
-func (m *mockManager) GetOrCreateTunnel(hostname string, scheme string) (tunnelmgr.TunnelHandle, error) {
+func (m *mockManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle, error) {
 	m.getCalls = append(m.getCalls, hostname)
-	m.getSchemes = append(m.getSchemes, scheme)
 	return m.tunnel, m.err
 }
 
 // retryMockManager returns different tunnels on successive calls,
 // simulating a dead tunnel being replaced with a fresh one.
 type retryMockManager struct {
-	tunnels    []tunnelmgr.TunnelHandle
-	callIndex  int
-	getCalls   []string
+	tunnels   []tunnelmgr.TunnelHandle
+	callIndex int
+	getCalls  []string
 }
 
-func (m *retryMockManager) GetOrCreateTunnel(hostname string, scheme string) (tunnelmgr.TunnelHandle, error) {
+func (m *retryMockManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle, error) {
 	m.getCalls = append(m.getCalls, hostname)
 	idx := m.callIndex
 	if idx >= len(m.tunnels) {
@@ -162,11 +156,6 @@ func TestServer_ServeHTTP_ValidHost(t *testing.T) {
 	// Verify manager was called with correct hostname (without port)
 	if len(mockMgr.getCalls) != 1 || mockMgr.getCalls[0] != "test.localhost" {
 		t.Errorf("Expected GetOrCreateTunnel called with 'test.localhost', got %v", mockMgr.getCalls)
-	}
-
-	// Verify scheme was passed correctly
-	if mockMgr.getSchemes[0] != "http" {
-		t.Errorf("Expected scheme 'http', got %q", mockMgr.getSchemes[0])
 	}
 
 	// Verify Touch was called

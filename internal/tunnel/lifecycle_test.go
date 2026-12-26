@@ -2,12 +2,14 @@ package tunnel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,8 +17,10 @@ import (
 
 	"github.com/atas/autotunnel/internal/config"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/httpstream"      //nolint:staticcheck // client-go's portforward still takes these types
 	"k8s.io/apimachinery/pkg/util/httpstream/spdy" //nolint:staticcheck // client-go's portforward still takes these types
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
@@ -33,6 +37,8 @@ type fakeAPIServer struct {
 	quietBackend  atomic.Bool  // accept connections, never send a byte
 	dials         atomic.Int64
 
+	onServiceGet func(r *http.Request) // runs before each service lookup is answered
+
 	mu    sync.Mutex
 	conns map[httpstream.Connection]struct{}
 }
@@ -40,7 +46,11 @@ type fakeAPIServer struct {
 func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	t.Helper()
 	f := &fakeAPIServer{conns: make(map[httpstream.Connection]struct{})}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.portForward))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", f.portForward)
+	mux.HandleFunc("GET /api/v1/namespaces/ns/services/svc", f.getService)
+	mux.HandleFunc("GET /api/v1/namespaces/ns/pods", f.listPods)
+	f.srv = httptest.NewServer(mux)
 	t.Cleanup(func() {
 		f.killConnections()
 		f.srv.Close()
@@ -52,6 +62,34 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 	}
 	f.clientset = clientset
 	return f
+}
+
+func (f *fakeAPIServer) getService(w http.ResponseWriter, r *http.Request) {
+	if f.onServiceGet != nil {
+		f.onServiceGet(r)
+	}
+	writeJSON(w, corev1.Service{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "test"},
+			Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80)}},
+		},
+	})
+}
+
+func (f *fakeAPIServer) listPods(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, corev1.PodList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+		Items: []corev1.Pod{{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func (f *fakeAPIServer) portForward(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +165,11 @@ func (f *fakeAPIServer) activeConnections() int {
 
 func (f *fakeAPIServer) newTunnel() *Tunnel {
 	cfg := config.K8sRouteConfig{Namespace: "ns", Pod: "pod", Port: 80}
+	return NewTunnel("test.localhost", cfg, f.clientset, f.restConfig, "", false)
+}
+
+func (f *fakeAPIServer) newServiceTunnel() *Tunnel {
+	cfg := config.K8sRouteConfig{Namespace: "ns", Service: "svc", Port: 80}
 	return NewTunnel("test.localhost", cfg, f.clientset, f.restConfig, "", false)
 }
 
@@ -268,6 +311,118 @@ func TestTunnel_MarkFailedBeforePortForwardCreated(t *testing.T) {
 	}
 }
 
+// A client that gives up while the service is looked up must not fail the others waiting
+// for the same tunnel.
+func TestTunnel_CancelledLookupLetsWaiterRetry(t *testing.T) {
+	f := newFakeAPIServer(t)
+	lookups := make(chan struct{}, 2)
+	var calls atomic.Int32
+	f.onServiceGet = func(r *http.Request) {
+		lookups <- struct{}{}
+		if calls.Add(1) == 1 {
+			<-r.Context().Done() // the first caller gives up before the answer
+		}
+	}
+	tun := f.newServiceTunnel()
+	defer tun.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- tun.Start(ctx) }()
+	<-lookups
+
+	second := make(chan error, 1)
+	go func() { second <- tun.Start(context.Background()) }()
+	time.Sleep(20 * time.Millisecond) // let it join the first start; it must also succeed if it is late
+	cancel()
+
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled Start = %v, want context.Canceled", err)
+	}
+	if err := <-second; err != nil {
+		t.Errorf("Start of the other caller = %v, want nil", err)
+	}
+	if got := tun.State(); got != StateRunning {
+		t.Errorf("state = %v, want %v", got, StateRunning)
+	}
+}
+
+// Shutdown stops tunnels that are still starting. Nobody owns them afterwards, so they must
+// not come up, whatever the start does next.
+func TestTunnel_StopWhileStarting(t *testing.T) {
+	expectStopped := func(t *testing.T, f *fakeAPIServer, tun *Tunnel, starts ...chan error) {
+		t.Helper()
+		for _, start := range starts {
+			select {
+			case err := <-start:
+				if err == nil {
+					t.Error("Start of a stopped tunnel should return an error")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Start did not return after Stop")
+			}
+		}
+		if got := tun.State(); got != StateStopped {
+			t.Errorf("state = %v, want %v", got, StateStopped)
+		}
+		if err := tun.Start(context.Background()); !errors.Is(err, ErrFailed) {
+			t.Errorf("Start after Stop = %v, want ErrFailed", err)
+		}
+		waitFor(t, "the port-forward to close", func() bool { return f.activeConnections() == 0 })
+	}
+	start := func(ctx context.Context, tun *Tunnel) chan error {
+		done := make(chan error, 1)
+		go func() { done <- tun.Start(ctx) }()
+		return done
+	}
+
+	t.Run("during the service lookup", func(t *testing.T) {
+		f := newFakeAPIServer(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		f.onServiceGet = func(*http.Request) { close(entered); <-release }
+		tun := f.newServiceTunnel()
+
+		first := start(context.Background(), tun)
+		<-entered
+		waiter := start(context.Background(), tun)
+		tun.Stop()
+		close(release)
+
+		expectStopped(t, f, tun, first, waiter)
+		if got := f.dials.Load(); got != 0 {
+			t.Errorf("dials = %d, want 0", got)
+		}
+	})
+
+	t.Run("during the port-forward dial", func(t *testing.T) {
+		f := newFakeAPIServer(t)
+		f.dialDelay.Store(int64(200 * time.Millisecond))
+		tun := f.newTunnel()
+
+		first := start(context.Background(), tun)
+		waitFor(t, "the port-forward to be created", tun.hasStopChan)
+		tun.Stop()
+
+		expectStopped(t, f, tun, first)
+	})
+
+	t.Run("then cancelled", func(t *testing.T) {
+		f := newFakeAPIServer(t)
+		f.onServiceGet = func(r *http.Request) { <-r.Context().Done() }
+		tun := f.newServiceTunnel()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		first := start(ctx, tun)
+		waitFor(t, "the start", func() bool { return tun.State() == StateStarting })
+		tun.Stop()
+		cancel()
+
+		expectStopped(t, f, tun, first)
+	})
+}
+
 // Runs handler-shaped goroutines against a port-forward that keeps dying, with a
 // manager-shaped replacement of failed tunnels. Meant for go test -race: both the
 // double close and the stopChan data race show up here. It is paced, because each
@@ -281,7 +436,7 @@ func TestTunnel_BurstDuringPortForwardDeath(t *testing.T) {
 	getOrCreate := func() *Tunnel {
 		mu.Lock()
 		defer mu.Unlock()
-		if current.State() == StateFailed {
+		if state := current.State(); state == StateFailed || state == StateStopped {
 			current = f.newTunnel()
 			all = append(all, current)
 		}
@@ -358,8 +513,8 @@ func TestTunnel_StreamFailureMarksTunnelFailed(t *testing.T) {
 	dialTunnel(t, tun)
 
 	waitFor(t, "the tunnel to be marked failed", func() bool { return tun.State() == StateFailed })
-	if tun.LastError() == nil {
-		t.Error("LastError should say why the tunnel failed")
+	if err := tun.Start(context.Background()); !errors.Is(err, ErrFailed) || !strings.Contains(err.Error(), "stream") {
+		t.Errorf("Start = %v, want ErrFailed with the stream failure", err)
 	}
 }
 

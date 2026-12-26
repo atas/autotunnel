@@ -2,7 +2,6 @@ package tcpserver
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -38,7 +37,6 @@ type portListener struct {
 	port         int
 	listenerType listenerType
 	listener     net.Listener
-	stopChan     chan struct{}
 }
 
 func NewServer(cfg *config.Config, mgr Manager) *Server {
@@ -82,7 +80,6 @@ func (s *Server) startListener(port int, lt listenerType) error {
 		port:         port,
 		listenerType: lt,
 		listener:     listener,
-		stopChan:     make(chan struct{}),
 	}
 
 	s.mu.Lock()
@@ -108,21 +105,18 @@ func (s *Server) startListener(port int, lt listenerType) error {
 func (s *Server) acceptLoop(pl *portListener) {
 	defer s.wg.Done()
 
+	var retryDelay time.Duration
 	for {
 		conn, err := pl.listener.Accept()
 		if err != nil {
-			select {
-			case <-pl.stopChan:
+			if s.ctx.Err() != nil {
 				return
-			case <-s.ctx.Done():
-				return
-			default:
-				if s.verbose {
-					log.Printf("[tcp:%d] Accept error: %v", pl.port, err)
-				}
-				continue
 			}
+			log.Printf("[tcp:%d] Accept error: %v", pl.port, err)
+			retryDelay = netutil.WaitAcceptRetry(s.ctx, retryDelay)
+			continue
 		}
+		retryDelay = 0
 
 		if pl.listenerType == listenerTypeJump {
 			go s.handleJumpConnection(pl.port, conn)
@@ -136,7 +130,8 @@ func (s *Server) handleConnection(localPort int, conn net.Conn) {
 	defer conn.Close()
 
 	// Get or create tunnel for this port
-	tunnel, err := s.manager.GetOrCreateTCPTunnel(localPort)
+	getTunnel := func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTCPTunnel(localPort) }
+	tunnel, err := getTunnel()
 	if err != nil {
 		log.Printf("[tcp:%d] Failed to get tunnel: %v", localPort, err)
 		return
@@ -145,25 +140,11 @@ func (s *Server) handleConnection(localPort int, conn net.Conn) {
 	defer func() { tunnel.Release() }() // the tunnel in use when it returns
 
 	// Ensure tunnel is started
-	if !tunnel.IsRunning() {
-		ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-		err := tunnel.Start(ctx)
-		if errors.Is(err, tunnelmgr.ErrTunnelFailed) {
-			// Another connection saw it fail after we got it, and the manager has a replacement
-			var next tunnelmgr.TunnelHandle
-			if next, err = s.manager.GetOrCreateTCPTunnel(localPort); err == nil {
-				tunnel.Release()
-				tunnel = next
-				tunnel.Acquire()
-				err = tunnel.Start(ctx)
-			}
-		}
-		if err != nil {
-			cancel()
-			log.Printf("[tcp:%d] Failed to start tunnel: %v", localPort, err)
-			return
-		}
-		cancel()
+	startCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+	defer cancel()
+	if tunnel, err = tunnelmgr.StartTunnel(startCtx, tunnel, getTunnel); err != nil {
+		log.Printf("[tcp:%d] Failed to start tunnel: %v", localPort, err)
+		return
 	}
 
 	// Connect to tunnel's local port
@@ -219,7 +200,6 @@ func (s *Server) Shutdown() {
 
 	s.mu.Lock()
 	for port, pl := range s.listeners {
-		close(pl.stopChan)
 		pl.listener.Close()
 		log.Printf("TCP listener stopped on port %d", port)
 	}

@@ -3,12 +3,14 @@ package httpserver
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -453,6 +455,65 @@ func TestServeHTTP_HTTPSBackendReusesOneConnection(t *testing.T) {
 	}
 	if got := http2.Load(); got != 0 {
 		t.Errorf("%d requests reached the backend over HTTP/2, want HTTP/1.1", got)
+	}
+}
+
+// Browsers open 6 connections per host. All of them must be reused for the next requests.
+func TestServeHTTP_ParallelRequestsReuseConnections(t *testing.T) {
+	const parallel = 6
+	var opened atomic.Int32
+	arrived, release := make(chan struct{}), make(chan struct{})
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		arrived <- struct{}{}
+		<-release
+	}))
+	backend.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	backend.Start()
+	defer backend.Close()
+
+	tun := &countingTunnel{localPort: listenerPort(backend.Listener)}
+	server := NewServer(testHTTPConfig(), nil)
+
+	for range 3 {
+		var wg sync.WaitGroup
+		for range parallel {
+			wg.Go(func() {
+				w := httptest.NewRecorder()
+				if err := server.proxyRequest(w, httptest.NewRequest("GET", "/", nil), "test.localhost", tun); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		for range parallel {
+			<-arrived // all in flight at once, each on its own connection
+		}
+		for range parallel {
+			release <- struct{}{}
+		}
+		wg.Wait()
+	}
+
+	if got := opened.Load(); got != parallel {
+		t.Errorf("backend connections opened = %d, want %d", got, parallel)
+	}
+}
+
+func TestServeHTTP_LogsEscapedPath(t *testing.T) {
+	logs := captureLog(t)
+	cfg := testHTTPConfig()
+	cfg.Verbose = true
+	server := NewServer(cfg, &mockManager{err: errors.New("no route")})
+
+	req := httptest.NewRequest("GET", "/a%0AFAKE", nil)
+	req.Host = "test.localhost"
+	server.ServeHTTP(httptest.NewRecorder(), req)
+
+	if got := logs.String(); !strings.Contains(got, "/a%0AFAKE") {
+		t.Errorf("log = %q, want the path escaped", got)
 	}
 }
 

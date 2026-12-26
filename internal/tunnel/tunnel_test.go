@@ -16,7 +16,7 @@ func TestState_String(t *testing.T) {
 		{StateIdle, "idle"},
 		{StateStarting, "starting"},
 		{StateRunning, "running"},
-		{StateStopping, "stopping"},
+		{StateStopped, "stopped"},
 		{StateFailed, "failed"},
 		{State(99), "unknown"}, // Unknown state
 	}
@@ -84,7 +84,7 @@ func TestTunnel_IsRunning(t *testing.T) {
 		{"idle", StateIdle, false},
 		{"starting", StateStarting, false},
 		{"running", StateRunning, true},
-		{"stopping", StateStopping, false},
+		{"stopped", StateStopped, false},
 		{"failed", StateFailed, false},
 	}
 
@@ -95,15 +95,6 @@ func TestTunnel_IsRunning(t *testing.T) {
 				t.Errorf("IsRunning() = %v, want %v", got, tt.expected)
 			}
 		})
-	}
-}
-
-func TestTunnel_Stop_NotRunning(t *testing.T) {
-	tunnel := &Tunnel{state: StateIdle}
-	tunnel.Stop() // Should not panic
-
-	if tunnel.state != StateIdle {
-		t.Errorf("state = %v, want %v (should remain unchanged)", tunnel.state, StateIdle)
 	}
 }
 
@@ -124,8 +115,8 @@ func TestTunnel_Stop_Running(t *testing.T) {
 		t.Error("stopChan should have been closed")
 	}
 
-	if tunnel.state != StateIdle {
-		t.Errorf("state = %v, want %v", tunnel.state, StateIdle)
+	if tunnel.state != StateStopped {
+		t.Errorf("state = %v, want %v", tunnel.state, StateStopped)
 	}
 }
 
@@ -187,32 +178,39 @@ func TestTunnel_StateTransitions(t *testing.T) {
 			description: "Starting state should be set before port-forward begins",
 		},
 		{
-			name:    "running to stopping via Stop",
+			name:    "running to stopped via Stop",
 			initial: StateRunning,
 			action: func(tun *Tunnel) {
 				tun.stopChan = make(chan struct{})
 				tun.Stop()
 			},
-			expected:    StateIdle,
-			description: "Stop should transition to idle",
+			expected:    StateStopped,
+			description: "Stop should transition to stopped",
 		},
 		{
-			name:    "stopping state does not respond to Stop",
-			initial: StateStopping,
-			action: func(tun *Tunnel) {
-				tun.Stop()
-			},
-			expected:    StateStopping,
-			description: "Stop on non-running state should be no-op",
+			name:        "idle to stopped via Stop",
+			initial:     StateIdle,
+			action:      (*Tunnel).Stop,
+			expected:    StateStopped,
+			description: "Stop is final even before a start",
 		},
 		{
-			name:    "failed state does not respond to Stop",
-			initial: StateFailed,
+			name:        "failed to stopped via Stop",
+			initial:     StateFailed,
+			action:      (*Tunnel).Stop,
+			expected:    StateStopped,
+			description: "Stop applies in any state",
+		},
+		{
+			name:    "stopped stays stopped",
+			initial: StateStopped,
 			action: func(tun *Tunnel) {
-				tun.Stop()
+				tun.MarkFailed(&testError{msg: "late failure"})
+				tun.setFailed(&testError{msg: "late failure"})
+				tun.cancelStart()
 			},
-			expected:    StateFailed,
-			description: "Stop on failed state should be no-op",
+			expected:    StateStopped,
+			description: "Nothing brings a stopped tunnel back",
 		},
 	}
 
@@ -238,8 +236,8 @@ func TestTunnel_Stop_WithNilStopChan(t *testing.T) {
 	// Should not panic
 	tunnel.Stop()
 
-	if tunnel.state != StateIdle {
-		t.Errorf("state = %v, want %v", tunnel.state, StateIdle)
+	if tunnel.state != StateStopped {
+		t.Errorf("state = %v, want %v", tunnel.state, StateStopped)
 	}
 }
 
@@ -253,17 +251,17 @@ func TestTunnel_Stop_MultipleCallsSafe(t *testing.T) {
 	// First stop
 	tunnel.Stop()
 
-	// State should be idle now
-	if tunnel.state != StateIdle {
-		t.Errorf("After first Stop: state = %v, want %v", tunnel.state, StateIdle)
+	// State should be stopped now
+	if tunnel.state != StateStopped {
+		t.Errorf("After first Stop: state = %v, want %v", tunnel.state, StateStopped)
 	}
 
 	// Second stop should be safe (no panic from double close)
 	tunnel.Stop()
 
-	// State should remain idle
-	if tunnel.state != StateIdle {
-		t.Errorf("After second Stop: state = %v, want %v", tunnel.state, StateIdle)
+	// State should remain stopped
+	if tunnel.state != StateStopped {
+		t.Errorf("After second Stop: state = %v, want %v", tunnel.state, StateStopped)
 	}
 }
 

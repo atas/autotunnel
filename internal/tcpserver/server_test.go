@@ -2,6 +2,8 @@ package tcpserver
 
 import (
 	"net"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -101,6 +103,42 @@ func TestServer_StartShutdown(t *testing.T) {
 	_, err = net.DialTimeout("tcp", "127.0.0.1:19100", 100*time.Millisecond)
 	if err == nil {
 		t.Error("Expected connection to fail after shutdown")
+	}
+}
+
+// failingListener fails every Accept, as when the process is out of file descriptors.
+type failingListener struct {
+	net.Listener
+	accepts atomic.Int32
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	l.accepts.Add(1)
+	return nil, syscall.EMFILE
+}
+
+func (l *failingListener) Close() error { return nil }
+
+func TestAcceptLoop_BacksOffWhenAcceptFails(t *testing.T) {
+	s := NewServer(testConfig(nil), &mockManager{})
+	failing := &failingListener{}
+	pl := &portListener{port: 5432, listener: failing}
+	s.listeners[5432] = pl
+	s.wg.Add(1)
+	go s.acceptLoop(pl)
+	time.Sleep(200 * time.Millisecond)
+
+	// 5, 10, 20, 40, 80 and 160ms apart
+	if got := failing.accepts.Load(); got > 10 {
+		t.Errorf("Accept called %d times in 200ms, want a handful", got)
+	}
+
+	done := make(chan struct{})
+	go func() { s.Shutdown(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not return")
 	}
 }
 
@@ -223,4 +261,3 @@ func TestServer_Start_MixedRoutesAndJump(t *testing.T) {
 	}
 	s.mu.RUnlock()
 }
-

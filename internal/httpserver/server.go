@@ -10,11 +10,12 @@ import (
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
+	"github.com/atas/autotunnel/internal/netutil"
 	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
 
 type Manager interface {
-	GetOrCreateTunnel(hostname string, scheme string) (tunnelmgr.TunnelHandle, error)
+	GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle, error)
 }
 
 type Server struct {
@@ -22,19 +23,25 @@ type Server struct {
 	manager              Manager
 	listener             *muxListener
 	server               *http.Server
-	done                 chan struct{}
 	tlsErrorCertProvider *tlsErrorCertProvider
+	firstByteTimeout     time.Duration
+
+	ctx    context.Context // ends at Shutdown
+	cancel context.CancelFunc
 }
 
 func NewServer(cfg *config.Config, mgr Manager) *Server {
 	// cert generation can fail (rare) - we just won't show TLS error pages then
 	certProvider, _ := newTLSErrorCertProvider()
 
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
 		config:               cfg,
 		manager:              mgr,
-		done:                 make(chan struct{}),
 		tlsErrorCertProvider: certProvider,
+		firstByteTimeout:     HTTPReadHeaderTimeout,
+		ctx:                  ctx,
+		cancel:               cancel,
 	}
 }
 
@@ -54,6 +61,9 @@ func (s *Server) Listen() error {
 		return fmt.Errorf("failed to listen on %s: %w", s.config.HTTP.ListenAddr, err)
 	}
 	s.listener = mux
+	if !isLoopback(mux.Addr()) {
+		log.Print(exposureWarning(mux.Addr(), s.config.HTTP.K8s.DynamicHost))
+	}
 
 	s.server = &http.Server{
 		Handler: s,
@@ -63,6 +73,20 @@ func (s *Server) Listen() error {
 		IdleTimeout:       120 * time.Second,
 	}
 	return nil
+}
+
+func isLoopback(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+	return ok && tcp.IP.IsLoopback()
+}
+
+func exposureWarning(addr net.Addr, dynamicHost string) string {
+	reach := "the configured routes"
+	if dynamicHost != "" {
+		reach = "any service or pod, as dynamic_host is set"
+	}
+	return fmt.Sprintf("Warning: http.listen %s is not a loopback address. There is no authentication: "+
+		"anyone who can reach the port uses your kubeconfig credentials to reach %s", addr, reach)
 }
 
 // Serve handles connections on the listener from Listen until Shutdown.
@@ -78,17 +102,18 @@ func (s *Server) Serve() error {
 
 	log.Printf("Server listening on %s (HTTP + TLS passthrough)", s.config.HTTP.ListenAddr)
 
+	var retryDelay time.Duration
 	for {
 		conn, err := mux.Listener.Accept()
 		if err != nil {
-			select {
-			case <-s.done:
+			if s.ctx.Err() != nil {
 				return nil
-			default:
-				log.Printf("Accept error: %v", err)
-				continue
 			}
+			log.Printf("Accept error: %v", err)
+			retryDelay = netutil.WaitAcceptRetry(s.ctx, retryDelay)
+			continue
 		}
+		retryDelay = 0
 
 		go s.handleConnection(conn)
 	}
@@ -97,19 +122,28 @@ func (s *Server) Serve() error {
 func (s *Server) handleConnection(conn net.Conn) {
 	peekConn := newPeekConn(conn)
 
-	if peekConn.isTLS() {
+	// A client that connects and stays silent must not hold the connection forever
+	_ = conn.SetReadDeadline(time.Now().Add(s.firstByteTimeout))
+	isTLS, err := peekConn.isTLS()
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{}) // both handlers set their own
+
+	if isTLS {
 		s.handleTLSConnection(peekConn)
 	} else {
 		select {
 		case s.listener.httpConns <- peekConn:
-		case <-s.done:
+		case <-s.ctx.Done():
 			_ = conn.Close()
 		}
 	}
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	close(s.done)
+	s.cancel()
 	// Close listener first - unblocks Accept() calls
 	if s.listener != nil {
 		_ = s.listener.Close()

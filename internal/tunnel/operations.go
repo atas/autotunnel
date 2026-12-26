@@ -45,21 +45,11 @@ func (t *Tunnel) IdleDuration() time.Duration {
 	return time.Since(t.lastAccess)
 }
 
-func (t *Tunnel) Hostname() string {
-	return t.hostname
-}
-
 func (t *Tunnel) Scheme() string {
 	if t.config.Scheme == "" {
 		return "http"
 	}
 	return t.config.Scheme
-}
-
-func (t *Tunnel) LastError() error {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.lastError
 }
 
 func (t *Tunnel) MarkFailed(err error) {

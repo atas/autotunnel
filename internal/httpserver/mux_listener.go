@@ -25,19 +25,19 @@ func (c *peekConn) Peek(n int) ([]byte, error) {
 	return c.reader.Peek(n)
 }
 
-func (c *peekConn) isTLS() bool {
+func (c *peekConn) isTLS() (bool, error) {
 	// 0x16 = TLS handshake record type
 	b, err := c.reader.Peek(1)
 	if err != nil {
-		return false
+		return false, err
 	}
-	return b[0] == 0x16
+	return b[0] == 0x16, nil
 }
 
 // muxListener routes connections to either TLS passthrough or HTTP based on first byte
 type muxListener struct {
 	net.Listener
-	httpConns chan net.Conn
+	httpConns chan net.Conn // unbuffered: a connection left in a buffer at shutdown would never be closed
 	done      chan struct{}
 }
 
@@ -48,7 +48,7 @@ func newMuxListener(addr string) (*muxListener, error) {
 	}
 	return &muxListener{
 		Listener:  l,
-		httpConns: make(chan net.Conn, 256),
+		httpConns: make(chan net.Conn),
 		done:      make(chan struct{}),
 	}, nil
 }

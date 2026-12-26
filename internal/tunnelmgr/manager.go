@@ -25,13 +25,10 @@ func defaultTunnelFactory(hostname string, cfg config.K8sRouteConfig,
 }
 
 type Manager struct {
-	mu sync.RWMutex
-
 	config *config.Config
 
-	tunnels      map[string]TunnelHandle // HTTP: hostname -> tunnel
-	tcpTunnels   map[int]TunnelHandle    // TCP: local port -> tunnel
-	tcpTunnelsMu sync.RWMutex
+	tunnels    tunnelSet[string] // HTTP: by hostname
+	tcpTunnels tunnelSet[int]    // TCP: by local port
 
 	tunnelFactory TunnelFactory
 
@@ -46,8 +43,8 @@ func NewManager(cfg *config.Config) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		config:        cfg,
-		tunnels:       make(map[string]TunnelHandle),
-		tcpTunnels:    make(map[int]TunnelHandle),
+		tunnels:       tunnelSet[string]{byKey: make(map[string]TunnelHandle)},
+		tcpTunnels:    tunnelSet[int]{byKey: make(map[int]TunnelHandle)},
 		tunnelFactory: defaultTunnelFactory,
 		clientFactory: k8sutil.NewClientFactory(cfg.Verbose),
 		ctx:           ctx,
@@ -70,25 +67,8 @@ func (m *Manager) Shutdown() {
 	log.Println("Shutting down tunnel manager...")
 	m.cancel()
 
-	m.mu.Lock()
-	for hostname, tunnel := range m.tunnels {
-		if tunnel.IsRunning() {
-			log.Printf("Stopping tunnel for %s", hostname)
-			tunnel.Stop()
-		}
-	}
-	m.tunnels = make(map[string]TunnelHandle)
-	m.mu.Unlock()
-
-	m.tcpTunnelsMu.Lock()
-	for port, tunnel := range m.tcpTunnels {
-		if tunnel.IsRunning() {
-			log.Printf("Stopping TCP tunnel for port %d", port)
-			tunnel.Stop()
-		}
-	}
-	m.tcpTunnels = make(map[int]TunnelHandle)
-	m.tcpTunnelsMu.Unlock()
+	m.tunnels.stopAll(func(hostname string) { log.Printf("Stopping tunnel for %s", hostname) })
+	m.tcpTunnels.stopAll(func(port int) { log.Printf("Stopping TCP tunnel for port %d", port) })
 
 	m.clientFactory.Clear()
 
@@ -99,9 +79,4 @@ func (m *Manager) Shutdown() {
 // GetClientForContext is exposed so tcpserver's jump handler can reuse our k8s clients
 func (m *Manager) GetClientForContext(kubeconfigPaths []string, contextName string) (*kubernetes.Clientset, *rest.Config, error) {
 	return m.clientFactory.GetClientForContext(kubeconfigPaths, contextName)
-}
-
-// ClientFactory returns the client factory (for testing)
-func (m *Manager) ClientFactory() *k8sutil.ClientFactory {
-	return m.clientFactory
 }

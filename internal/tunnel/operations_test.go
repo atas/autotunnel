@@ -18,14 +18,6 @@ func TestTunnel_LocalPort(t *testing.T) {
 	}
 }
 
-func TestTunnel_Hostname(t *testing.T) {
-	tunnel := &Tunnel{hostname: "grafana.localhost"}
-
-	if got := tunnel.Hostname(); got != "grafana.localhost" {
-		t.Errorf("Hostname() = %q, want %q", got, "grafana.localhost")
-	}
-}
-
 func TestTunnel_Scheme(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -64,23 +56,6 @@ func TestTunnel_Touch_IdleDuration(t *testing.T) {
 	idle = tunnel.IdleDuration()
 	if idle > 100*time.Millisecond {
 		t.Errorf("After Touch(), IdleDuration() = %v, expected < 100ms", idle)
-	}
-}
-
-func TestTunnel_LastError(t *testing.T) {
-	tunnel := &Tunnel{}
-
-	// Initially nil
-	if err := tunnel.LastError(); err != nil {
-		t.Errorf("LastError() = %v, want nil", err)
-	}
-
-	// Set an error
-	testErr := &testError{msg: "test error"}
-	tunnel.lastError = testErr
-
-	if err := tunnel.LastError(); err != testErr {
-		t.Errorf("LastError() = %v, want %v", err, testErr)
 	}
 }
 

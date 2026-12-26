@@ -18,20 +18,6 @@ sequenceDiagram
     main->>cfg: LoadConfig(path)
     cfg-->>main: *Config
 
-    main->>mgr: NewManager(cfg)
-    mgr-->>main: *Manager
-
-    main->>http: NewServer(cfg, manager)
-    http-->>main: *Server
-
-    alt TCP routes configured
-        main->>tcp: NewServer(cfg, manager)
-        tcp-->>main: *Server
-    end
-
-    main->>mgr: Start()
-    Note over mgr: Starts idle cleanup loop
-
     alt auto_reload_config enabled
         main->>watch: NewConfigWatcher(path, cfg, cliVerbose)
         watch-->>main: *ConfigWatcher
@@ -39,6 +25,20 @@ sequenceDiagram
     end
 
     loop Main run loop
+        main->>mgr: NewManager(cfg)
+        mgr-->>main: *Manager
+
+        main->>http: NewServer(cfg, manager)
+        http-->>main: *Server
+
+        alt TCP routes configured
+            main->>tcp: NewServer(cfg, manager)
+            tcp-->>main: *Server
+        end
+
+        main->>mgr: Start()
+        Note over mgr: Starts idle cleanup loop
+
         alt TCP server exists
             main->>tcp: Start()
             Note over tcp: Starts port listeners
@@ -77,18 +77,18 @@ sequenceDiagram
     alt First byte == 0x16 (TLS)
         mux->>srv: handleTLSConnection()
         srv->>srv: extractSNI() from ClientHello
-        srv->>mgr: GetOrCreateTunnel(sni, "https")
+        srv->>mgr: GetOrCreateTunnel(sni)
         mgr-->>srv: TunnelHandle
-        srv->>tun: Start() if not running
+        srv->>tun: Start() if not running, through StartTunnel()
         tun->>tun: discoverTargetPod()
         tun->>tun: createPortForwarder()
         Note over tun: SPDY port-forward to K8s
         srv->>srv: Bidirectional copy (passthrough)
     else HTTP request
         mux->>handler: Route to http.Server
-        handler->>mgr: GetOrCreateTunnel(host, "http")
+        handler->>mgr: GetOrCreateTunnel(host)
         mgr-->>handler: TunnelHandle
-        handler->>tun: Start() if not running
+        handler->>tun: Start() if not running, through StartTunnel()
         handler->>handler: ReverseProxy to 127.0.0.1:localPort
     end
 ```
@@ -109,7 +109,7 @@ sequenceDiagram
     alt Route type (direct port-forward)
         tcp->>mgr: GetOrCreateTCPTunnel(port)
         mgr-->>tcp: TunnelHandle
-        tcp->>tun: Start() if not running
+        tcp->>tun: Start() if not running, through StartTunnel()
         tun->>k8s: SPDY port-forward
         tcp->>tcp: Bidirectional copy to backend
     else Jump type (jump-host)
@@ -181,6 +181,7 @@ sequenceDiagram
     validate->>validate: Check required fields
     validate->>validate: Validate routes
     validate-->>cfg: error or nil
+    cfg->>cfg: lowercaseHostnames()
     cfg-->>caller: *Config, error
 
     Note over ops: PrintRoutes(), PrintTCPRoutes()
@@ -189,11 +190,11 @@ sequenceDiagram
 
 | File | Purpose |
 |------|---------|
-| `config.go` | `LoadConfig()`, kubeconfig resolution |
-| `types.go` | All struct definitions (`Config`, `HTTPConfig`, `K8sRouteConfig`, etc.) |
+| `config.go` | `Config` struct, `LoadConfig()`, kubeconfig resolution |
+| `types.go` | The other struct definitions (`HTTPConfig`, `K8sRouteConfig`, etc.) |
 | `defaults.go` | `DefaultConfig()` with sensible defaults |
 | `validate.go` | `Validate()` method, route validation |
-| `operations.go` | `PrintRoutes()`, `ShouldAutoReload()`, helper methods |
+| `operations.go` | `HTTPRoute()` (case-insensitive lookup), `PrintRoutes()`, `ShouldAutoReload()`, helper methods |
 | `execpath.go` | `ExpandExecPath()` for systemd/launchd PATH issues |
 
 ---
@@ -221,7 +222,7 @@ sequenceDiagram
         alt Error occurs
             tls->>err: sendTLSErrorPage()
             err->>err: Generate self-signed cert
-            err->>err: TLS handshake + HTML error
+            err->>err: TLS handshake + plain text error
         else Success
             tls->>tls: Bidirectional TCP copy
         end
@@ -241,7 +242,6 @@ sequenceDiagram
 | `tls_passthrough.go` | `handleTLSConnection()`, `extractSNI()` - raw TCP forwarding |
 | `tls_error_handler.go` | `sendTLSErrorPage()` - user-friendly TLS error pages |
 | `tls_error_cert.go` | Dynamic self-signed certificate generation for error pages |
-| `tls_error_page.go` | HTML template for TLS error pages |
 
 ---
 
@@ -343,6 +343,8 @@ sequenceDiagram
     else Error/Timeout
         pf->>tun: state = StateFailed
         pf->>tun: lastError = err
+    else ctx cancelled, here or in discoverTargetPod()
+        pf->>tun: state = StateIdle
     end
 
     caller->>ops: Touch()
@@ -353,7 +355,7 @@ sequenceDiagram
 
     caller->>tun: Stop()
     tun->>tun: close(stopChan)
-    tun->>tun: state = StateIdle
+    tun->>tun: state = StateStopped (final)
 ```
 
 | File | Purpose |
@@ -385,7 +387,7 @@ sequenceDiagram
     caller->>mgr: Start()
     mgr->>ops: idleCleanupLoop() [goroutine]
 
-    caller->>ops: GetOrCreateTunnel(hostname, scheme)
+    caller->>ops: GetOrCreateTunnel(hostname)
     ops->>ops: Check tunnels map
     alt Not found in static routes
         ops->>dyn: ParseDynamicHostname()
@@ -410,17 +412,18 @@ sequenceDiagram
     end
 
     caller->>mgr: Shutdown()
-    mgr->>mgr: Stop all tunnels
+    mgr->>mgr: Stop all tunnels, refuse new ones
     mgr->>cf: Clear()
 ```
 
 | File | Purpose |
 |------|---------|
-| `manager.go` | `Manager` struct, `NewManager()`, `Start()`, `Shutdown()`, owns `k8sutil.ClientFactory` |
-| `operations.go` | `GetOrCreateTunnel()`, `idleCleanupLoop()`, HTTP tunnel management |
-| `tcp_operations.go` | `GetOrCreateTCPTunnel()`, TCP tunnel management |
+| `manager.go` | `Manager` struct, `TunnelFactory` type, `NewManager()`, `Start()`, `Shutdown()`, owns `k8sutil.ClientFactory` |
+| `operations.go` | `GetOrCreateTunnel()`, `StartTunnel()`, `idleCleanupLoop()` |
+| `tcp_operations.go` | `GetOrCreateTCPTunnel()` |
+| `tunnel_set.go` | `tunnelSet` - tunnels by key, with lookup, idle cleanup and stop, used for both HTTP and TCP |
 | `dynamic_route.go` | `ParseDynamicHostname()` - pattern-based route resolution |
-| `types.go` | `TunnelHandle` interface, `TunnelFactory` type |
+| `types.go` | `TunnelHandle` interface, `ErrTunnelFailed` |
 
 ---
 
@@ -450,7 +453,7 @@ sequenceDiagram
         Note over w: Ignore the event if the links, size and modified time are as at the last event
         w->>w: Debounce timer (500ms), restarted only by events that changed them
         Note over w: Stop here if they are as at the last load
-        w->>w: reloadConfig()
+        w->>w: reloadConfig(), which does nothing once auto_reload_config is false
         w->>cfg: LoadConfig(path)
         cfg-->>w: *Config (validated)
 
@@ -506,7 +509,7 @@ sequenceDiagram
 
     caller->>pod: FindReadyPod(ctx, clientset, ns, labels, svc)
     pod->>k8s: List Pods (selector, Running)
-    pod->>pod: Find first ready pod
+    pod->>pod: Find first ready pod, avoiding ones being deleted
     pod-->>caller: *Pod
 
     caller->>pod: WaitForPodReady(ctx, clientset, ns, name, timeout)
@@ -532,6 +535,7 @@ Shared network utilities for connection handling.
 | File | Purpose |
 |------|---------|
 | `copy.go` | `BidirectionalCopy()` - copies data between two connections with proper TCP half-close handling |
+| `accept.go` | `WaitAcceptRetry()` - backs off when a listener's `Accept()` keeps failing |
 
 ---
 
@@ -555,29 +559,23 @@ main.go
 
 ```
     ┌─────────┐
-    │  Idle   │◄─────────────────┐
-    └────┬────┘                  │
-         │ Start()               │ Stop() or error
-         ▼                       │
-    ┌─────────┐                  │
-    │Starting │──────────────────┤
-    └────┬────┘   timeout/fail   │
-         │                       │
-    ┌────┴────┐                  │
-    │         │                  │
-    ▼         ▼                  │
- ready     error                 │
-    │         │                  │
-    ▼         ▼                  │
-┌───────┐ ┌────────┐             │
-│Running│ │ Failed │             │
-└───┬───┘ └────────┘             │
-    │         ▲                  │
-    │ Stop()  │ error            │
-    ▼         │                  │
-┌─────────┐   │                  │
-│Stopping │───┴──────────────────┘
-└─────────┘
+    │  Idle   │◄───────┐
+    └────┬────┘        │
+         │ Start()     │ caller's context ended
+         ▼             │
+    ┌─────────┐        │
+    │Starting │────────┘
+    └────┬────┘
+         │
+    ┌────┴─────┐
+    │ ready    │ error, timeout or MarkFailed()
+    ▼          ▼
+┌───────┐  ┌────────┐
+│Running│─►│ Failed │
+└───────┘  └────────┘
+      error or MarkFailed()
+
+ any state ── Stop() ──► Stopped
 ```
 
 **Concurrent Start() Handling:**
@@ -587,17 +585,19 @@ When multiple goroutines call `Start()` concurrently:
 2. Subsequent callers see `StateStarting` and call `awaitReady()`
 3. `awaitReady()` polls state every 100ms until:
    - `StateRunning`: returns success
-   - `StateFailed`: returns the stored error
-   - `StateIdle`: retries `Start()` (first caller failed, cleaned up)
+   - `StateFailed` or `StateStopped`: returns the stored error
+   - `StateIdle`: retries `Start()` (the first caller gave up)
 
-**Failed is final:**
+**Failed and Stopped are final:**
 
-`Start()` on a failed tunnel returns an error. The manager replaces it on the next `GetOrCreateTunnel()`.
+`Start()` on such a tunnel returns `ErrFailed`, and the manager replaces the tunnel on the next `GetOrCreateTunnel()`.
+`StartTunnel()` does both: it starts a tunnel, or its replacement if it had already failed.
 
 **State Preservation:**
 
-The manager only removes tunnels from its map when they are in `StateFailed` or `StateStopping`.
-Tunnels in `StateStarting`, `StateIdle`, or `StateRunning` are preserved to handle concurrent access.
+`GetOrCreateTunnel()` only replaces tunnels in `StateFailed` or `StateStopped`. Tunnels in `StateStarting`,
+`StateIdle`, or `StateRunning` are preserved to handle concurrent access. Idle cleanup removes tunnels
+unused for longer than the idle timeout, except in `StateStarting`. After `Shutdown()` no tunnel is created.
 
 ### Connection Routing
 

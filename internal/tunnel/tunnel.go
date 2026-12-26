@@ -18,7 +18,7 @@ const (
 	StateIdle State = iota
 	StateStarting
 	StateRunning
-	StateStopping
+	StateStopped
 	StateFailed
 )
 
@@ -30,8 +30,8 @@ func (s State) String() string {
 		return "starting"
 	case StateRunning:
 		return "running"
-	case StateStopping:
-		return "stopping"
+	case StateStopped:
+		return "stopped"
 	case StateFailed:
 		return "failed"
 	default:
@@ -75,9 +75,11 @@ func NewTunnel(hostname string, cfg config.K8sRouteConfig, clientset kubernetes.
 	}
 }
 
-// ErrFailed is what Start returns for a tunnel that has failed. The manager has replaced it, so
-// a caller holding it asks the manager again.
+// ErrFailed is what Start returns for a tunnel that has failed or was stopped. The manager has
+// replaced it, so a caller holding it asks the manager again.
 var ErrFailed = errors.New("tunnel already failed")
+
+var errStopped = errors.New("tunnel stopped")
 
 func (t *Tunnel) Start(ctx context.Context) error {
 	t.mu.Lock()
@@ -89,8 +91,8 @@ func (t *Tunnel) Start(ctx context.Context) error {
 		t.mu.Unlock()
 		return t.awaitReady(ctx) // Wait for first caller to complete
 	}
-	if t.state == StateFailed {
-		// A failed tunnel stays failed and the manager replaces it. Restarting it
+	if t.state == StateFailed || t.state == StateStopped {
+		// A failed or stopped tunnel stays that way and the manager replaces it. Restarting it
 		// here could bring back an object the manager has already dropped.
 		err := t.lastError
 		t.mu.Unlock()
@@ -122,7 +124,7 @@ func (t *Tunnel) awaitReady(ctx context.Context) error {
 			switch state {
 			case StateRunning:
 				return nil // Success
-			case StateFailed:
+			case StateFailed, StateStopped:
 				return lastErr
 			case StateIdle:
 				return t.Start(ctx) // First caller failed, retry
@@ -132,17 +134,13 @@ func (t *Tunnel) awaitReady(ctx context.Context) error {
 	}
 }
 
+// Stop is final in any state: a start in progress is abandoned, and Start refuses the tunnel.
 func (t *Tunnel) Stop() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	if t.state != StateRunning {
-		return
-	}
-
-	t.state = StateStopping
+	t.lastError = errStopped
+	t.state = StateStopped
 	t.closeStopChan()
-	t.state = StateIdle
 }
 
 // closeStopChan stops the current port-forward. The caller must hold mu.

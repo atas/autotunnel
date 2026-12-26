@@ -81,7 +81,7 @@ func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname st
 	}
 
 	statusCode := errType.statusCode()
-	body := renderErrorPage(statusCode, hostname, errMsg)
+	body := []byte(errMsg)
 
 	response := fmt.Sprintf(
 		"HTTP/1.1 %d %s\r\n"+

@@ -41,6 +41,7 @@ func (c *countingTunnel) Touch()                      {}
 func (c *countingTunnel) Acquire()                    { c.active.Add(1) }
 func (c *countingTunnel) Release()                    { c.active.Add(-1) }
 func (c *countingTunnel) ActiveConns() int            { return int(c.active.Load()) }
+func (c *countingTunnel) MarkFailed(error)            {}
 
 func waitForActiveConns(t *testing.T, tun *countingTunnel, want int) {
 	t.Helper()
@@ -171,7 +172,7 @@ type seqManager struct {
 	calls   int
 }
 
-func (m *seqManager) GetOrCreateTunnel(string, string) (tunnelmgr.TunnelHandle, error) {
+func (m *seqManager) GetOrCreateTunnel(string) (tunnelmgr.TunnelHandle, error) {
 	t := m.tunnels[min(m.calls, len(m.tunnels)-1)]
 	m.calls++
 	return t, nil
@@ -270,17 +271,21 @@ func TestServeHTTP_RetryStaleFailedTunnelUsesReplacement(t *testing.T) {
 	deadPort := closed.Addr().(*net.TCPAddr).Port
 	_ = closed.Close()
 
-	dead := &retryMockTunnel{running: true, localPort: deadPort, scheme: "http"}
+	dead := &countingTunnel{localPort: deadPort}
+	stale := &staleTunnel{}
 	fresh := &countingTunnel{localPort: backend.Listener.Addr().(*net.TCPAddr).Port}
-	mgr := &seqManager{tunnels: []tunnelmgr.TunnelHandle{dead, &staleTunnel{}, fresh}}
+	mgr := &seqManager{tunnels: []tunnelmgr.TunnelHandle{dead, stale, fresh}}
 	front := httptest.NewServer(NewServer(testHTTPConfig(), mgr))
-	defer front.Close()
 
 	resp, err := http.Get(front.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
+	front.Close() // waits for the handler to finish
+	if d, s, f := dead.ActiveConns(), stale.active.Load(), fresh.ActiveConns(); d != 0 || s != 0 || f != 0 {
+		t.Errorf("connections still counted: dead %d, stale %d, fresh %d", d, s, f)
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want 200", resp.StatusCode)
 	}

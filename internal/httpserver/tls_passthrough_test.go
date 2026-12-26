@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -38,24 +39,20 @@ func (m *tlsMockTunnel) Scheme() string              { return "https" }
 func (m *tlsMockTunnel) Touch()                      { m.touchCalled = true }
 func (m *tlsMockTunnel) IdleDuration() time.Duration { return 0 }
 func (m *tlsMockTunnel) State() tunnel.State         { return tunnel.StateRunning }
-func (m *tlsMockTunnel) LastError() error            { return nil }
-func (m *tlsMockTunnel) Hostname() string            { return "mock.localhost" }
 func (m *tlsMockTunnel) MarkFailed(err error)        { m.running = false }
 
 // tlsMockManager implements Manager interface for TLS tests
 type tlsMockManager struct {
-	mu         sync.Mutex
-	tunnel     tunnelmgr.TunnelHandle
-	err        error
-	getCalls   []string
-	getSchemes []string
+	mu       sync.Mutex
+	tunnel   tunnelmgr.TunnelHandle
+	err      error
+	getCalls []string
 }
 
-func (m *tlsMockManager) GetOrCreateTunnel(hostname string, scheme string) (tunnelmgr.TunnelHandle, error) {
+func (m *tlsMockManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.getCalls = append(m.getCalls, hostname)
-	m.getSchemes = append(m.getSchemes, scheme)
 	return m.tunnel, m.err
 }
 
@@ -63,12 +60,6 @@ func (m *tlsMockManager) GetCalls() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string{}, m.getCalls...)
-}
-
-func (m *tlsMockManager) GetSchemes() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]string{}, m.getSchemes...)
 }
 
 func TestExtractSNI_EmptyData(t *testing.T) {
@@ -157,6 +148,29 @@ func TestExtractSNI_MultipleHosts(t *testing.T) {
 	}
 }
 
+// The name is written to logs and to the error certificate, so nothing a hostname can't
+// have may come through, and the error must not repeat it either.
+func TestExtractSNI_InvalidName(t *testing.T) {
+	for name, sni := range map[string]string{
+		"empty":           "",
+		"newline":         "a.localhost\nFAKE LOG LINE",
+		"terminal escape": "a\x1b[2Jb.localhost",
+		"space":           "a b.localhost",
+		"non-ASCII":       "a\u009b.localhost",
+		"over-long":       strings.Repeat("a", 256),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := extractSNI(generateClientHello(sni))
+			if err == nil {
+				t.Fatalf("extractSNI = %q, want an error", got)
+			}
+			if sni != "" && strings.Contains(err.Error(), sni) {
+				t.Errorf("error repeats the name: %q", err)
+			}
+		})
+	}
+}
+
 func TestHandleTLSConnection_Success(t *testing.T) {
 	// Create a TLS backend using net.Pipe for simplicity
 	// We just need to verify the TLS passthrough extracts SNI and routes correctly
@@ -225,12 +239,6 @@ func TestHandleTLSConnection_Success(t *testing.T) {
 	calls := mockMgr.GetCalls()
 	if len(calls) != 1 || calls[0] != testSNI {
 		t.Errorf("Expected GetOrCreateTunnel called with %q, got %v", testSNI, calls)
-	}
-
-	// Verify scheme was https for TLS
-	schemes := mockMgr.GetSchemes()
-	if len(schemes) > 0 && schemes[0] != "https" {
-		t.Errorf("Expected scheme 'https', got %q", schemes[0])
 	}
 }
 
@@ -377,4 +385,3 @@ func TestForwardClientHello(t *testing.T) {
 		t.Errorf("Expected SNI %q, got %q", testSNI, extractedSNI)
 	}
 }
-
