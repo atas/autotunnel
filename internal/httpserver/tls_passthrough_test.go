@@ -98,7 +98,7 @@ func TestExtractSNI_MultipleHosts(t *testing.T) {
 	}
 }
 
-// The name is written to logs and to the error certificate, so nothing a hostname can't
+// The name is written to logs and to the error page, so nothing a hostname can't
 // have may come through, and the error must not repeat it either.
 func TestExtractSNI_InvalidName(t *testing.T) {
 	for name, sni := range map[string]string{

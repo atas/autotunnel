@@ -221,8 +221,7 @@ sequenceDiagram
         tls->>tls: extractSNI()
         alt Error occurs
             tls->>err: sendTLSErrorPage()
-            err->>err: Generate self-signed cert
-            err->>err: TLS handshake + plain text error
+            err->>err: TLS handshake with a self-signed cert + plain text error
         else Success
             tls->>tls: Bidirectional TCP copy
         end
@@ -244,7 +243,7 @@ sequenceDiagram
 | `http_handler.go` | `ServeHTTP()` - reverse proxy with header injection |
 | `tls_passthrough.go` | `handleTLSConnection()`, `extractSNI()` - raw TCP forwarding |
 | `tls_error_handler.go` | `sendTLSErrorPage()` - user-friendly TLS error pages |
-| `tls_error_cert.go` | Dynamic self-signed certificate generation for error pages |
+| `tls_error_cert.go` | `newTLSErrorCert()` - the self-signed certificate for error pages, one per server start |
 
 ---
 

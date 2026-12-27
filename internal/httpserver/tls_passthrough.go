@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -38,7 +39,7 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 	sni, err := extractSNI(hello)
 	if err != nil {
 		log.Printf("[tls] Failed to extract SNI: %v", err)
-		s.sendTLSErrorPage(conn.Conn, hello, "", tlsErrorSNIExtraction, fmt.Sprintf("Failed to extract SNI: %v", err))
+		s.sendTLSErrorPage(conn.Conn, hello, "", http.StatusBadRequest, fmt.Sprintf("Failed to extract SNI: %v", err))
 		return
 	}
 
@@ -50,7 +51,7 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 	tunnel, err := getTunnel()
 	if err != nil {
 		log.Printf("[tls] [%s] Error: %v", sni, err)
-		s.sendTLSErrorPage(conn.Conn, hello, sni, tlsErrorRouteNotFound, fmt.Sprintf("No service configured for host: %s", sni))
+		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusNotFound, fmt.Sprintf("No service configured for host: %s", sni))
 		return
 	}
 	tunnel.Acquire()
@@ -60,7 +61,7 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 	defer cancel()
 	if tunnel, err = tunnelmgr.StartTunnel(startCtx, tunnel, getTunnel); err != nil {
 		log.Printf("[tls] [%s] Failed to start tunnel: %v", sni, err)
-		s.sendTLSErrorPage(conn.Conn, hello, sni, tlsErrorTunnelStartup, fmt.Sprintf("Failed to start tunnel: %v", err))
+		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to start tunnel: %v", err))
 		return
 	}
 
@@ -72,7 +73,7 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 		log.Printf("[tls] [%s] Failed to connect to backend: %v", sni, err)
 		// Port-forward is likely dead -- mark tunnel failed so next connection recreates it
 		tunnel.MarkFailed(fmt.Errorf("backend dial failed: %w", err))
-		s.sendTLSErrorPage(conn.Conn, hello, sni, tlsErrorBackendConnection, fmt.Sprintf("Failed to connect to backend: %v", err))
+		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to connect to backend: %v", err))
 		return
 	}
 	defer backendConn.Close()
@@ -80,7 +81,7 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 	// replay the ClientHello we already read - backend hasn't seen it yet
 	if _, err := backendConn.Write(hello); err != nil {
 		log.Printf("[tls] [%s] Failed to forward ClientHello: %v", sni, err)
-		s.sendTLSErrorPage(conn.Conn, hello, sni, tlsErrorForwarding, fmt.Sprintf("Failed to forward ClientHello: %v", err))
+		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to forward ClientHello: %v", err))
 		return
 	}
 
@@ -220,7 +221,7 @@ func findSNIInExtensions(extensions []byte, extLen int) (string, error) {
 				return "", fmt.Errorf("SNI name truncated")
 			}
 			name := string(extData[5 : 5+nameLen])
-			// The name ends up in logs and in the error certificate
+			// The name ends up in logs and on the error page
 			if name == "" || len(name) > 255 || strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
 				return "", fmt.Errorf("SNI name is not a valid hostname")
 			}

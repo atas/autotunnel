@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
 	"net"
@@ -19,13 +20,13 @@ type Manager interface {
 }
 
 type Server struct {
-	config               *config.Config
-	manager              Manager
-	listener             *muxListener
-	server               *http.Server
-	tlsErrorCertProvider *tlsErrorCertProvider
-	firstByteTimeout     time.Duration
-	backendProbeDelay    time.Duration
+	config            *config.Config
+	manager           Manager
+	listener          *muxListener
+	server            *http.Server
+	tlsErrorCert      *tls.Certificate // nil if it could not be generated
+	firstByteTimeout  time.Duration
+	backendProbeDelay time.Duration
 
 	ctx    context.Context // ends at Shutdown
 	cancel context.CancelFunc
@@ -33,17 +34,17 @@ type Server struct {
 
 func NewServer(cfg *config.Config, mgr Manager) *Server {
 	// cert generation can fail (rare) - we just won't show TLS error pages then
-	certProvider, _ := newTLSErrorCertProvider()
+	errorCert, _ := newTLSErrorCert()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
-		config:               cfg,
-		manager:              mgr,
-		tlsErrorCertProvider: certProvider,
-		firstByteTimeout:     HTTPReadHeaderTimeout,
-		backendProbeDelay:    BackendProbeDelay,
-		ctx:                  ctx,
-		cancel:               cancel,
+		config:            cfg,
+		manager:           mgr,
+		tlsErrorCert:      errorCert,
+		firstByteTimeout:  HTTPReadHeaderTimeout,
+		backendProbeDelay: BackendProbeDelay,
+		ctx:               ctx,
+		cancel:            cancel,
 	}
 }
 

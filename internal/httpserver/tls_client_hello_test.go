@@ -1,11 +1,13 @@
 package httpserver
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -168,20 +170,24 @@ func TestHandleConnection_LargeRealClientHello(t *testing.T) {
 	}
 }
 
-// The error page replays the hello into its own TLS handshake, which has to name
-// the host the client asked for rather than failing to parse the hello.
+// The error page replays the hello into its own TLS handshake, and has to name the
+// host the client asked for rather than failing to parse the hello.
 func TestHandleConnection_LargeClientHelloGetsErrorPageForHost(t *testing.T) {
 	mgr := &mockManager{err: errors.New("no route configured")}
 	client := dialThroughServer(t, NewServer(testHTTPConfig(), mgr))
 
 	tlsClient := tls.Client(client, &tls.Config{ServerName: "big.localhost", NextProtos: paddingProtos(7000), InsecureSkipVerify: true})
 	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := tlsClient.Handshake(); err != nil {
-		t.Fatalf("handshake with the error page failed: %v", err)
+	resp, err := http.ReadResponse(bufio.NewReader(tlsClient), nil) // does the handshake first
+	if err != nil {
+		t.Fatalf("no error page: %v", err)
 	}
-
-	if name := tlsClient.ConnectionState().PeerCertificates[0].Subject.CommonName; name != "big.localhost" {
-		t.Errorf("error page certificate is for %q, want big.localhost", name)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusNotFound || !strings.Contains(string(body), "big.localhost") {
+		t.Errorf("error page = %d %q, want a 404 that names big.localhost", resp.StatusCode, body)
 	}
 }
 

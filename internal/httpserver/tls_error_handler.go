@@ -12,51 +12,15 @@ import (
 	"time"
 )
 
-type tlsErrorType int
-
-const (
-	tlsErrorSNIExtraction tlsErrorType = iota
-	tlsErrorRouteNotFound
-	tlsErrorTunnelStartup
-	tlsErrorBackendConnection
-	tlsErrorForwarding
-)
-
-func (e tlsErrorType) statusCode() int {
-	switch e {
-	case tlsErrorRouteNotFound:
-		return http.StatusNotFound
-	case tlsErrorSNIExtraction:
-		return http.StatusBadRequest
-	default:
-		return http.StatusBadGateway
-	}
-}
-
-// sendTLSErrorPage generates a self-signed cert, completes TLS handshake,
-// and returns an HTTP error. Without this, browsers just show "connection reset".
-func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname string, errType tlsErrorType, errMsg string) {
-	if s.tlsErrorCertProvider == nil {
-		return
-	}
-
-	if hostname == "" {
-		hostname = "unknown.localhost"
-	}
-
-	cert, err := s.tlsErrorCertProvider.GetCertificate(hostname)
-	if err != nil {
-		if s.config.Verbose {
-			log.Printf("[tls] [%s] Failed to generate error cert: %v", hostname, err)
-		}
-		return
-	}
-	if cert == nil {
+// sendTLSErrorPage completes the TLS handshake with a self-signed certificate and
+// returns an HTTP error. Without this, browsers just show "connection reset".
+func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname string, statusCode int, errMsg string) {
+	if s.tlsErrorCert == nil {
 		return
 	}
 
 	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{*cert},
+		Certificates: []tls.Certificate{*s.tlsErrorCert},
 		MinVersion:   tls.VersionTLS12,
 	}
 
@@ -83,7 +47,6 @@ func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname st
 		return
 	}
 
-	statusCode := errType.statusCode()
 	body := []byte(errMsg)
 
 	response := fmt.Sprintf(
