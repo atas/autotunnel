@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/atas/autotunnel/internal/config"
@@ -11,220 +12,70 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
-// ============================================================================
-// discoverTargetPod tests (with fake K8s clientset)
-// ============================================================================
-
-func TestDiscoverTargetPod_DirectPodMode(t *testing.T) {
-	ctx := context.Background()
-
-	tunnel := &Tunnel{
-		hostname: "test.localhost",
-		config: config.K8sRouteConfig{
-			Namespace: "test-ns",
-			Pod:       "my-pod",
-			Port:      8080,
-		},
-		verbose: false,
-	}
-
-	podName, port, err := tunnel.discoverTargetPod(ctx)
-	if err != nil {
-		t.Fatalf("discoverTargetPod() error = %v", err)
-	}
-	if podName != "my-pod" {
-		t.Errorf("discoverTargetPod() podName = %q, want %q", podName, "my-pod")
-	}
-	if port != 8080 {
-		t.Errorf("discoverTargetPod() port = %d, want %d", port, 8080)
-	}
-}
-
-func TestDiscoverTargetPod_ServiceMode_NumericPort(t *testing.T) {
-	ctx := context.Background()
-
-	// Create a service with numeric target port
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-svc",
-			Namespace: "test-ns",
-		},
-		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{"app": "test"},
-			Ports: []corev1.ServicePort{
-				{
-					Port:       80,
-					TargetPort: intstr.FromInt32(8080),
+func TestDiscoverTargetPod(t *testing.T) {
+	clientset := fake.NewSimpleClientset(
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-svc", Namespace: "test-ns"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "test"},
+				Ports: []corev1.ServicePort{
+					{Name: "http", Port: 80, TargetPort: intstr.FromInt32(8080)},
+					{Name: "https", Port: 443, TargetPort: intstr.FromString("https")},
 				},
 			},
 		},
-	}
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pod",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"app": "test"},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "empty-svc", Namespace: "test-ns"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "none"},
+				Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(8080)}},
 			},
 		},
-	}
-
-	fakeClient := fake.NewSimpleClientset(svc, pod)
-
-	tunnel := &Tunnel{
-		hostname:  "test.localhost",
-		clientset: fakeClient,
-		config: config.K8sRouteConfig{
-			Namespace: "test-ns",
-			Service:   "test-svc",
-			Port:      80,
-		},
-		verbose: false,
-	}
-
-	podName, port, err := tunnel.discoverTargetPod(ctx)
-	if err != nil {
-		t.Fatalf("discoverTargetPod() error = %v", err)
-	}
-	if podName != "test-pod" {
-		t.Errorf("discoverTargetPod() podName = %q, want %q", podName, "test-pod")
-	}
-	if port != 8080 {
-		t.Errorf("discoverTargetPod() port = %d, want %d (target port)", port, 8080)
-	}
-}
-
-func TestDiscoverTargetPod_ServiceMode_NamedPort(t *testing.T) {
-	ctx := context.Background()
-
-	// Create a service with named target port
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-svc",
-			Namespace: "test-ns",
-		},
-		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{"app": "test"},
-			Ports: []corev1.ServicePort{
-				{
-					Port:       443,
-					TargetPort: intstr.FromString("https"),
-				},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns", Labels: map[string]string{"app": "test"}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:  "main",
+				Ports: []corev1.ContainerPort{{Name: "https", ContainerPort: 8443}},
+			}}},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 			},
 		},
+	)
+
+	tests := []struct {
+		name     string
+		route    config.K8sRouteConfig
+		wantPod  string
+		wantPort int
+		wantErr  string
+	}{
+		{name: "pod route", route: config.K8sRouteConfig{Pod: "my-pod", Port: 9090}, wantPod: "my-pod", wantPort: 9090},
+		{name: "numeric target port", route: config.K8sRouteConfig{Service: "test-svc", Port: 80}, wantPod: "test-pod", wantPort: 8080},
+		{name: "named target port", route: config.K8sRouteConfig{Service: "test-svc", Port: 443}, wantPod: "test-pod", wantPort: 8443},
+		{name: "missing service", route: config.K8sRouteConfig{Service: "nonexistent-svc", Port: 80}, wantErr: "failed to get service"},
+		{name: "service without pods", route: config.K8sRouteConfig{Service: "empty-svc", Port: 80}, wantErr: "no running pods"},
 	}
 
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pod",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"app": "test"},
-		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{
-				{
-					Name: "main",
-					Ports: []corev1.ContainerPort{
-						{Name: "https", ContainerPort: 8443},
-					},
-				},
-			},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-			},
-		},
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.route.Namespace = "test-ns"
+			tunnel := NewTunnel("test.localhost", tt.route, clientset, nil, false)
 
-	fakeClient := fake.NewSimpleClientset(svc, pod)
-
-	tunnel := &Tunnel{
-		hostname:  "test.localhost",
-		clientset: fakeClient,
-		config: config.K8sRouteConfig{
-			Namespace: "test-ns",
-			Service:   "test-svc",
-			Port:      443,
-		},
-		verbose: false,
-	}
-
-	podName, port, err := tunnel.discoverTargetPod(ctx)
-	if err != nil {
-		t.Fatalf("discoverTargetPod() error = %v", err)
-	}
-	if podName != "test-pod" {
-		t.Errorf("discoverTargetPod() podName = %q, want %q", podName, "test-pod")
-	}
-	if port != 8443 {
-		t.Errorf("discoverTargetPod() port = %d, want %d (resolved from named port)", port, 8443)
-	}
-}
-
-func TestDiscoverTargetPod_ServiceNotFound(t *testing.T) {
-	ctx := context.Background()
-
-	fakeClient := fake.NewSimpleClientset() // No services
-
-	tunnel := &Tunnel{
-		hostname:  "test.localhost",
-		clientset: fakeClient,
-		config: config.K8sRouteConfig{
-			Namespace: "test-ns",
-			Service:   "nonexistent-svc",
-			Port:      80,
-		},
-		verbose: false,
-	}
-
-	_, _, err := tunnel.discoverTargetPod(ctx)
-	if err == nil {
-		t.Fatal("discoverTargetPod() expected error for nonexistent service, got nil")
-	}
-}
-
-func TestDiscoverTargetPod_NoPodsForService(t *testing.T) {
-	ctx := context.Background()
-
-	// Create service but no pods
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-svc",
-			Namespace: "test-ns",
-		},
-		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{"app": "test"},
-			Ports: []corev1.ServicePort{
-				{
-					Port:       80,
-					TargetPort: intstr.FromInt32(8080),
-				},
-			},
-		},
-	}
-
-	fakeClient := fake.NewSimpleClientset(svc)
-
-	tunnel := &Tunnel{
-		hostname:  "test.localhost",
-		clientset: fakeClient,
-		config: config.K8sRouteConfig{
-			Namespace: "test-ns",
-			Service:   "test-svc",
-			Port:      80,
-		},
-		verbose: false,
-	}
-
-	_, _, err := tunnel.discoverTargetPod(ctx)
-	if err == nil {
-		t.Fatal("discoverTargetPod() expected error for no pods, got nil")
+			pod, port, err := tunnel.discoverTargetPod(context.Background())
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("discoverTargetPod() error = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("discoverTargetPod() error = %v", err)
+			}
+			if pod != tt.wantPod || port != tt.wantPort {
+				t.Errorf("discoverTargetPod() = %q, %d, want %q, %d", pod, port, tt.wantPod, tt.wantPort)
+			}
+		})
 	}
 }
