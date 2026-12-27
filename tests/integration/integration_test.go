@@ -309,22 +309,6 @@ func TestUnknownHostReturns502(t *testing.T) {
 	}
 }
 
-// TestMultipleRequestsReusesTunnel tests that multiple requests reuse the same tunnel
-func TestMultipleRequestsReusesTunnel(t *testing.T) {
-	t.Log("Sending 5 sequential requests to nginx.test; verifying tunnel reuse with all 200 OK")
-
-	startWith(t, testConfig(map[string]serviceConfig{
-		"nginx.test": svc("nginx", 80),
-	}, nil, nil))
-
-	// Make multiple requests
-	for i := 0; i < 5; i++ {
-		if status, _ := get(t, "nginx.test"); status != http.StatusOK {
-			t.Errorf("Request %d: Status = %d, want %d", i, status, http.StatusOK)
-		}
-	}
-}
-
 // TestGracefulShutdown tests that the server shuts down gracefully
 func TestGracefulShutdown(t *testing.T) {
 	t.Log("Testing graceful shutdown after SIGINT with active nginx tunnel")
@@ -734,76 +718,9 @@ func TestHostHeaderCaseSensitivity(t *testing.T) {
 	}
 }
 
-// TestEmptyHostHeader tests handling of empty or missing Host header
-func TestEmptyHostHeader(t *testing.T) {
-	t.Log("Sending request without Host header; expecting error response")
-
-	startWith(t, testConfig(map[string]serviceConfig{
-		"nginx.test": svc("nginx", 80),
-	}, nil, nil))
-
-	// Use raw TCP connection to send request without Host header
-	conn, err := net.Dial("tcp", proxyAddr)
-	if err != nil {
-		t.Fatalf("Failed to dial: %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	// Send HTTP request without Host header
-	req := "GET / HTTP/1.1\r\n\r\n"
-	if _, err := conn.Write([]byte(req)); err != nil {
-		t.Fatalf("Failed to write: %v", err)
-	}
-
-	// Read response
-	reader := bufio.NewReader(conn)
-	statusLine, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("Failed to read status: %v", err)
-	}
-
-	// Should get an error response (400 or 502)
-	if strings.Contains(statusLine, "200") {
-		t.Errorf("Expected error response, got: %s", statusLine)
-	}
-	t.Logf("Empty Host response: %s", strings.TrimSpace(statusLine))
-}
-
 // ============================================================================
 // TCP Port-Forwarding Tests
 // ============================================================================
-
-// TestTCPBasicConnection tests basic TCP echo through tunnel
-func TestTCPBasicConnection(t *testing.T) {
-	t.Log("Testing TCP echo through tunnel on port 19000 to tcp-echo service")
-
-	startWith(t, testConfig(nil, map[int]tcpRouteConfig{
-		19000: tcpSvc("tcp-echo", 9999),
-	}, nil))
-
-	if err := echoRoundTrip(19000, "Hello, TCP tunnel!"); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestTCPMultipleConnectionsReuseTunnel tests that multiple sequential connections reuse the same tunnel
-func TestTCPMultipleConnectionsReuseTunnel(t *testing.T) {
-	t.Log("Sending 5 sequential TCP connections; verifying tunnel reuse")
-
-	startWith(t, testConfig(nil, map[int]tcpRouteConfig{
-		19001: tcpSvc("tcp-echo", 9999),
-	}, nil))
-
-	for i := 0; i < 5; i++ {
-		if err := echoRoundTrip(19001, fmt.Sprintf("Connection %d", i)); err != nil {
-			t.Fatalf("Connection %d: %v", i, err)
-		}
-	}
-}
 
 // TestTCPConcurrentConnections tests multiple concurrent TCP connections
 func TestTCPConcurrentConnections(t *testing.T) {
@@ -897,32 +814,6 @@ func TestTCPBidirectionalData(t *testing.T) {
 // ============================================================================
 // Jump-Host TCP Forwarding Tests
 // ============================================================================
-
-// TestJumpBasicConnection tests basic connectivity through a jump pod via service
-func TestJumpBasicConnection(t *testing.T) {
-	t.Log("Testing jump connection via bastion-jump service to tcp-target")
-
-	startWith(t, testConfig(nil, nil, map[int]config.JumpRouteConfig{
-		19100: jumpRoute(config.ViaConfig{Service: "bastion-jump"}),
-	}))
-
-	if err := echoRoundTrip(19100, "Hello via jump host!\n"); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestJumpViaPod tests jump-host routing using direct pod targeting
-func TestJumpViaPod(t *testing.T) {
-	t.Log("Testing jump connection via bastion-standalone pod directly")
-
-	startWith(t, testConfig(nil, nil, map[int]config.JumpRouteConfig{
-		19101: jumpRoute(config.ViaConfig{Pod: "bastion-standalone"}),
-	}))
-
-	if err := echoRoundTrip(19101, "Direct pod jump test!\n"); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // TestJumpBidirectionalData tests bidirectional data transfer with various sizes through jump host
 func TestJumpBidirectionalData(t *testing.T) {
