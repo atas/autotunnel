@@ -1,11 +1,13 @@
 package httpserver
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -116,8 +118,8 @@ func dialThroughServer(t *testing.T, server *Server) net.Conn {
 	return client
 }
 
-func newTLSTestServer(port int) (*Server, *tlsMockManager) {
-	mgr := &tlsMockManager{tunnel: &tlsMockTunnel{running: true, localPort: port}}
+func newTLSTestServer(port int) (*Server, *mockManager) {
+	mgr := newMockManager(&mockTunnel{running: true, localPort: port})
 	return NewServer(testHTTPConfig(), mgr), mgr
 }
 
@@ -162,26 +164,30 @@ func TestHandleConnection_LargeRealClientHello(t *testing.T) {
 		if err != nil || sni != "big.localhost" {
 			t.Errorf("padding %d: backend hello gave sni %q, err %v", padding, sni, err)
 		}
-		if calls := mgr.GetCalls(); len(calls) != 1 || calls[0] != "big.localhost" {
+		if calls := mgr.getCalls(); len(calls) != 1 || calls[0] != "big.localhost" {
 			t.Errorf("padding %d: GetOrCreateTunnel calls = %v", padding, calls)
 		}
 	}
 }
 
-// The error page replays the hello into its own TLS handshake, which has to name
-// the host the client asked for rather than failing to parse the hello.
+// The error page replays the hello into its own TLS handshake, and has to name the
+// host the client asked for rather than failing to parse the hello.
 func TestHandleConnection_LargeClientHelloGetsErrorPageForHost(t *testing.T) {
-	mgr := &tlsMockManager{err: errors.New("no route configured")}
+	mgr := &mockManager{err: errors.New("no route configured")}
 	client := dialThroughServer(t, NewServer(testHTTPConfig(), mgr))
 
 	tlsClient := tls.Client(client, &tls.Config{ServerName: "big.localhost", NextProtos: paddingProtos(7000), InsecureSkipVerify: true})
 	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := tlsClient.Handshake(); err != nil {
-		t.Fatalf("handshake with the error page failed: %v", err)
+	resp, err := http.ReadResponse(bufio.NewReader(tlsClient), nil) // does the handshake first
+	if err != nil {
+		t.Fatalf("no error page: %v", err)
 	}
-
-	if name := tlsClient.ConnectionState().PeerCertificates[0].Subject.CommonName; name != "big.localhost" {
-		t.Errorf("error page certificate is for %q, want big.localhost", name)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "No tunnel for host 'big.localhost': no route configured"; resp.StatusCode != http.StatusBadGateway || string(body) != want {
+		t.Errorf("error page = %d %q, want 502 %q", resp.StatusCode, body, want)
 	}
 }
 
@@ -221,7 +227,7 @@ func TestHandleConnection_SplitClientHello(t *testing.T) {
 			if got := readBackend(t, received); !bytes.Equal(got, want) {
 				t.Errorf("backend got %d bytes that differ from the %d sent", len(got), len(want))
 			}
-			if calls := mgr.GetCalls(); len(calls) != 1 || calls[0] != "split.localhost" {
+			if calls := mgr.getCalls(); len(calls) != 1 || calls[0] != "split.localhost" {
 				t.Errorf("GetOrCreateTunnel calls = %v", calls)
 			}
 		})

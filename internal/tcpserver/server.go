@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
@@ -14,55 +15,42 @@ import (
 	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
 
-type listenerType int
-
-const (
-	listenerTypeRoute listenerType = iota // direct port-forward
-	listenerTypeJump                      // jump-host via exec+socat/nc
-)
-
 type Server struct {
 	config  *config.Config
 	manager Manager
 	verbose bool
 
-	mu        sync.RWMutex
-	listeners map[int]*portListener
+	listeners []net.Listener
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
-type portListener struct {
-	port         int
-	listenerType listenerType
-	listener     net.Listener
-	stopChan     chan struct{}
-}
-
 func NewServer(cfg *config.Config, mgr Manager) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
-		config:    cfg,
-		manager:   mgr,
-		verbose:   cfg.Verbose,
-		listeners: make(map[int]*portListener),
-		ctx:       ctx,
-		cancel:    cancel,
+		config:  cfg,
+		manager: mgr,
+		verbose: cfg.Verbose,
+		ctx:     ctx,
+		cancel:  cancel,
 	}
 }
 
+// Start and Shutdown must not run at the same time.
 func (s *Server) Start() error {
-	for port := range s.config.TCP.K8s.Routes {
-		if err := s.startListener(port, listenerTypeRoute); err != nil {
+	for port, route := range s.config.TCP.K8s.Routes {
+		dest := fmt.Sprintf("%s/%s:%d", route.Namespace, route.TargetDisplay(), route.Port)
+		if err := s.startListener(port, dest, s.handleConnection); err != nil {
 			s.Shutdown()
 			return err
 		}
 	}
 
-	for port := range s.config.TCP.K8s.Jump {
-		if err := s.startListener(port, listenerTypeJump); err != nil {
+	for port, route := range s.config.TCP.K8s.Jump {
+		dest := fmt.Sprintf("%s:%d via %s/%s (jump)", route.Target.Host, route.Target.Port, route.Namespace, route.Via.TargetDisplay())
+		if err := s.startListener(port, dest, s.handleJumpConnection); err != nil {
 			s.Shutdown()
 			return err
 		}
@@ -71,100 +59,60 @@ func (s *Server) Start() error {
 	return nil
 }
 
-func (s *Server) startListener(port int, lt listenerType) error {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	listener, err := net.Listen("tcp", addr)
+func (s *Server) startListener(port int, dest string, handle func(int, net.Conn)) error {
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return fmt.Errorf("failed to listen on TCP port %d: %w", port, err)
 	}
+	s.serve(port, listener, handle)
+	log.Printf("TCP listener started on %s -> %s", listener.Addr(), dest)
 
-	pl := &portListener{
-		port:         port,
-		listenerType: lt,
-		listener:     listener,
-		stopChan:     make(chan struct{}),
+	// Many clients try ::1 first for "localhost", and would reach whoever else listens there.
+	// It is optional: any other error means there is no IPv6 loopback to reach.
+	listener, err = net.Listen("tcp", fmt.Sprintf("[::1]:%d", port))
+	if err == nil {
+		s.serve(port, listener, handle)
+	} else if errors.Is(err, syscall.EADDRINUSE) {
+		log.Printf("Warning: another process listens on [::1]:%d, and clients using localhost may reach it. Use 127.0.0.1:%d instead", port, port)
 	}
-
-	s.mu.Lock()
-	s.listeners[port] = pl
-	s.mu.Unlock()
-
-	s.wg.Add(1)
-	go s.acceptLoop(pl)
-
-	var destStr string
-	if lt == listenerTypeJump {
-		jumpCfg := s.config.TCP.K8s.Jump[port]
-		destStr = fmt.Sprintf("-> %s:%d via %s/%s (jump)",
-			jumpCfg.Target.Host, jumpCfg.Target.Port, jumpCfg.Namespace, jumpCfg.Via.TargetDisplay())
-	} else {
-		routeCfg := s.config.TCP.K8s.Routes[port]
-		destStr = fmt.Sprintf("-> %s/%s:%d", routeCfg.Namespace, routeCfg.TargetDisplay(), routeCfg.Port)
-	}
-	log.Printf("TCP listener started on %s %s", addr, destStr)
 	return nil
 }
 
-func (s *Server) acceptLoop(pl *portListener) {
+func (s *Server) serve(port int, listener net.Listener, handle func(int, net.Conn)) {
+	s.listeners = append(s.listeners, listener)
+	s.wg.Add(1)
+	go s.acceptLoop(port, listener, handle)
+}
+
+func (s *Server) acceptLoop(port int, listener net.Listener, handle func(int, net.Conn)) {
 	defer s.wg.Done()
 
+	var retryDelay time.Duration
 	for {
-		conn, err := pl.listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
-			select {
-			case <-pl.stopChan:
+			if s.ctx.Err() != nil {
 				return
-			case <-s.ctx.Done():
-				return
-			default:
-				if s.verbose {
-					log.Printf("[tcp:%d] Accept error: %v", pl.port, err)
-				}
-				continue
 			}
+			log.Printf("[tcp:%d] Accept error: %v", port, err)
+			retryDelay = netutil.WaitAcceptRetry(s.ctx, retryDelay)
+			continue
 		}
+		retryDelay = 0
 
-		if pl.listenerType == listenerTypeJump {
-			go s.handleJumpConnection(pl.port, conn)
-		} else {
-			go s.handleConnection(pl.port, conn)
-		}
+		go handle(port, conn)
 	}
 }
 
 func (s *Server) handleConnection(localPort int, conn net.Conn) {
 	defer conn.Close()
 
-	// Get or create tunnel for this port
-	tunnel, err := s.manager.GetOrCreateTCPTunnel(localPort)
+	tunnel, err := tunnelmgr.RunningTunnel(s.ctx, func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTCPTunnel(localPort) })
 	if err != nil {
-		log.Printf("[tcp:%d] Failed to get tunnel: %v", localPort, err)
+		log.Printf("[tcp:%d] No tunnel: %v", localPort, err)
 		return
 	}
-	tunnel.Acquire()
-	defer func() { tunnel.Release() }() // the tunnel in use when it returns
-
-	// Ensure tunnel is started
-	if !tunnel.IsRunning() {
-		ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-		err := tunnel.Start(ctx)
-		if errors.Is(err, tunnelmgr.ErrTunnelFailed) {
-			// Another connection saw it fail after we got it, and the manager has a replacement
-			var next tunnelmgr.TunnelHandle
-			if next, err = s.manager.GetOrCreateTCPTunnel(localPort); err == nil {
-				tunnel.Release()
-				tunnel = next
-				tunnel.Acquire()
-				err = tunnel.Start(ctx)
-			}
-		}
-		if err != nil {
-			cancel()
-			log.Printf("[tcp:%d] Failed to start tunnel: %v", localPort, err)
-			return
-		}
-		cancel()
-	}
+	defer tunnel.Release()
 
 	// Connect to tunnel's local port
 	backendAddr := fmt.Sprintf("127.0.0.1:%d", tunnel.LocalPort())
@@ -175,8 +123,6 @@ func (s *Server) handleConnection(localPort int, conn net.Conn) {
 		return
 	}
 	defer backend.Close()
-
-	tunnel.Touch()
 
 	if s.verbose {
 		log.Printf("[tcp:%d] Connection established -> backend port %d", localPort, tunnel.LocalPort())
@@ -192,23 +138,14 @@ func (s *Server) handleConnection(localPort int, conn net.Conn) {
 func (s *Server) handleJumpConnection(localPort int, conn net.Conn) {
 	defer conn.Close()
 
-	s.mu.RLock()
-	route, exists := s.config.TCP.K8s.Jump[localPort]
-	kubeconfigs := s.config.TCP.K8s.ResolvedKubeconfigs
-	s.mu.RUnlock()
-
-	if !exists {
-		log.Printf("[jump:%d] No route configured", localPort)
-		return
-	}
-
-	clientset, restConfig, err := s.manager.GetClientForContext(kubeconfigs, route.Context)
+	route := s.config.TCP.K8s.Jump[localPort]
+	clientset, restConfig, err := s.manager.GetClientForContext(s.config.TCP.K8s.ResolvedKubeconfigs, route.Context)
 	if err != nil {
 		log.Printf("[jump:%d] Failed to get K8s client: %v", localPort, err)
 		return
 	}
 
-	handler := NewJumpHandler(route, kubeconfigs, clientset, restConfig, s.verbose)
+	handler := NewJumpHandler(route, clientset, restConfig, s.verbose)
 	if err := handler.HandleConnection(s.ctx, conn, localPort); err != nil {
 		log.Printf("[jump:%d] Connection error: %v", localPort, err)
 	}
@@ -217,14 +154,11 @@ func (s *Server) handleJumpConnection(localPort int, conn net.Conn) {
 func (s *Server) Shutdown() {
 	s.cancel()
 
-	s.mu.Lock()
-	for port, pl := range s.listeners {
-		close(pl.stopChan)
-		pl.listener.Close()
-		log.Printf("TCP listener stopped on port %d", port)
+	for _, listener := range s.listeners {
+		listener.Close()
+		log.Printf("TCP listener stopped on %s", listener.Addr())
 	}
-	s.listeners = make(map[int]*portListener)
-	s.mu.Unlock()
+	s.listeners = nil
 
 	s.wg.Wait()
 }

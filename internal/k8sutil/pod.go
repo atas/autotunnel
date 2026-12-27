@@ -3,30 +3,29 @@ package k8sutil
 import (
 	"context"
 	"fmt"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
-// FindReadyPod finds a ready pod matching the given selector labels.
-// If no pods are found or none are ready, it returns an error or falls back
-// to the first running pod (which might still work even if not ready).
-//
-// Parameters:
-//   - ctx: context for the API call
-//   - clientset: Kubernetes clientset
-//   - namespace: the namespace to search in
-//   - selectorLabels: label selector to match pods
-//   - serviceName: service name for error messages (optional, can be empty)
-func FindReadyPod(ctx context.Context, clientset kubernetes.Interface, namespace string, selectorLabels map[string]string, serviceName string) (*corev1.Pod, error) {
+// FindReadyPod finds a ready pod of the given service.
+// It returns an error if no pod is running. If none is ready, it falls back to a
+// running one, which might still work. A pod being deleted usually stays running and
+// ready for its grace period, so it comes after other ready pods, but before one that
+// is not ready, such as its replacement while that starts.
+func FindReadyPod(ctx context.Context, clientset kubernetes.Interface, svc *corev1.Service) (*corev1.Pod, error) {
+	// FormatLabelSelector turns this into "<none>", which the API server can't parse, and an
+	// empty selector would match every pod in the namespace.
+	if len(svc.Spec.Selector) == 0 {
+		return nil, fmt.Errorf("service %s has no selector, so it has no pods to forward to", svc.Name)
+	}
+
 	selector := metav1.FormatLabelSelector(&metav1.LabelSelector{
-		MatchLabels: selectorLabels,
+		MatchLabels: svc.Spec.Selector,
 	})
 
-	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+	pods, err := clientset.CoreV1().Pods(svc.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: selector,
 		FieldSelector: "status.phase=Running",
 	})
@@ -35,57 +34,36 @@ func FindReadyPod(ctx context.Context, clientset kubernetes.Interface, namespace
 	}
 
 	if len(pods.Items) == 0 {
-		if serviceName != "" {
-			return nil, fmt.Errorf("no running pods found for service %s", serviceName)
-		}
-		return nil, fmt.Errorf("no running pods found matching selector %s", selector)
+		return nil, fmt.Errorf("no running pods found for service %s", svc.Name)
 	}
 
-	// Select the first ready pod
+	best := &pods.Items[0]
 	for i := range pods.Items {
-		pod := &pods.Items[i]
-		for _, cond := range pod.Status.Conditions {
-			if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-				return pod, nil
-			}
+		if pod := &pods.Items[i]; podRank(pod) > podRank(best) {
+			best = pod
 		}
 	}
-
-	// Not ideal but better than failing - pod might still work
-	return &pods.Items[0], nil
+	return best, nil
 }
 
-// WaitForPodReady polls until a pod is ready or timeout/context cancellation
-func WaitForPodReady(ctx context.Context, clientset kubernetes.Interface, namespace, name string, timeout time.Duration) error {
-	const pollInterval = 1 * time.Second
-	deadline := time.Now().Add(timeout)
+// podRank orders running pods by how likely a tunnel to them works and lasts.
+func podRank(pod *corev1.Pod) int {
+	rank := 0
+	if IsPodReady(pod) {
+		rank += 2
+	}
+	if pod.DeletionTimestamp == nil {
+		rank++
+	}
+	return rank
+}
 
-	for {
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timeout waiting for pod %s to be ready", name)
-		}
-
-		pod, err := clientset.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			if errors.IsNotFound(err) {
-				return fmt.Errorf("pod %s was deleted", name)
-			}
-			// Transient error, continue polling
-		} else {
-			for _, cond := range pod.Status.Conditions {
-				if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-					return nil
-				}
-			}
-			if pod.Status.Phase == corev1.PodFailed {
-				return fmt.Errorf("pod %s failed", name)
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pollInterval):
+// IsPodReady reports whether the pod has the Ready condition.
+func IsPodReady(pod *corev1.Pod) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
 		}
 	}
+	return false
 }

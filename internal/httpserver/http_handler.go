@@ -1,7 +1,6 @@
 package httpserver
 
 import (
-	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -11,25 +10,34 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
 
-// httpsBackendTransport is shared by all requests to scheme: https backends, so
-// connections are pooled and closed when idle. It speaks HTTP/1.1 to the backend,
-// because a custom TLS config turns off Transport's automatic HTTP/2.
-var httpsBackendTransport = &http.Transport{
-	TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	IdleConnTimeout: HTTPSBackendIdleConnTimeout,
+// backendTransport is shared by all requests, so connections are pooled and closed when
+// idle. It speaks HTTP/1.1 to the backend, because a custom TLS config turns off
+// Transport's automatic HTTP/2.
+var backendTransport = &http.Transport{
+	TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+	TLSHandshakeTimeout: BackendTLSHandshakeTimeout,
+	IdleConnTimeout:     BackendIdleConnTimeout,
+	// Browsers open several connections per host, and each new one to the backend costs
+	// round trips to the cluster. Go keeps only 2 by default.
+	MaxIdleConnsPerHost: 32,
+	// As in http.DefaultTransport: let the backend refuse an upload before it is sent
+	ExpectContinueTimeout: time.Second,
+	// Requests and bodies pass through as they are: don't ask for gzip and unpack it here
+	DisableCompression: true,
 }
 
 // isDynamicHost reports whether host resolves through dynamic routing. Static
 // routes take priority, as they do in the manager.
 func (s *Server) isDynamicHost(host string) bool {
-	if _, static := s.config.HTTP.K8s.Routes[host]; static {
+	if _, static := s.config.HTTPRoute(host); static {
 		return false
 	}
-	_, dynamic := tunnelmgr.ParseDynamicHostname(host, s.config.HTTP.K8s.DynamicHost, "http")
+	_, dynamic := tunnelmgr.ParseDynamicHostname(host, s.config.HTTP.K8s.DynamicHost)
 	return dynamic
 }
 
@@ -83,7 +91,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.config.Verbose {
-		log.Printf("[http] [%s] %s %s", host, r.Method, r.URL.Path)
+		log.Printf("[http] [%s] %s %s", host, r.Method, r.URL.EscapedPath())
 	}
 
 	// WebSocket upgrades arrive here like any other request
@@ -94,20 +102,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tunnel, err := s.manager.GetOrCreateTunnel(host, "http")
+	getTunnel := func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(host) }
+	tunnel, err := tunnelmgr.RunningTunnel(r.Context(), getTunnel)
 	if err != nil {
-		log.Printf("[http] [%s] Error: %v", host, err)
-		http.Error(w, fmt.Sprintf("No service configured for host: %s", host), http.StatusBadGateway)
+		log.Printf("[http] [%s] No tunnel: %v", host, err)
+		http.Error(w, fmt.Sprintf("No tunnel for host '%s': %v", host, err), http.StatusBadGateway)
 		return
 	}
-
-	if tunnel, err = s.startTunnel(r.Context(), host, tunnel); err != nil {
-		log.Printf("[http] [%s] Failed to start tunnel: %v", host, err)
-		http.Error(w, fmt.Sprintf("Failed to start tunnel: %v", err), http.StatusBadGateway)
-		return
-	}
-
-	tunnel.Touch()
+	defer tunnel.Release()
 
 	proxyErr := s.proxyRequest(w, r, host, tunnel)
 	if proxyErr == nil {
@@ -122,43 +124,39 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[http] [%s] Proxy error: %v", host, proxyErr)
+	// The backend controls this text, which can quote megabytes of a malformed header
+	log.Printf("[http] [%s] Proxy error: %.1000v", host, proxyErr)
 
 	// A failed dial means the port-forward's local listener is gone and the backend
 	// never saw the request, so get a fresh tunnel and send it again. Any other error
 	// can come from the backend, so it leaves the shared tunnel alone, and the request
-	// is only sent again if that is safe. A black-holed port-forward is caught by the
-	// tunnel itself, when it fails to open a stream, so the retry gets a fresh one.
+	// is only sent again if that is safe. A black-holed port-forward, or one whose pod is
+	// gone, has been failed by the tunnel itself by now, so the retry gets a fresh one. That
+	// takes a new stream, and a request on a pooled connection opens none: the probe in
+	// proxyRequest does.
 	retry := isSafeToRepeat(r)
 	if isDialError(proxyErr) {
 		tunnel.MarkFailed(proxyErr)
 		retry = true
 	}
 	if !retry {
-		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %v", host, proxyErr), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %.1000v", host, proxyErr), http.StatusBadGateway)
 		return
 	}
 	log.Printf("[http] [%s] Retrying", host)
 
-	tunnel, err = s.manager.GetOrCreateTunnel(host, "http")
+	next, err := tunnelmgr.RunningTunnel(r.Context(), getTunnel)
 	if err != nil {
-		log.Printf("[http] [%s] Retry error: %v", host, err)
-		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %v", host, proxyErr), http.StatusBadGateway)
+		log.Printf("[http] [%s] No tunnel for the retry: %v", host, err)
+		http.Error(w, fmt.Sprintf("No tunnel for host '%s': %v", host, err), http.StatusBadGateway)
 		return
 	}
+	defer next.Release()
 
-	if tunnel, err = s.startTunnel(r.Context(), host, tunnel); err != nil {
-		log.Printf("[http] [%s] Retry failed to start tunnel: %v", host, err)
-		http.Error(w, fmt.Sprintf("Failed to start tunnel: %v", err), http.StatusBadGateway)
-		return
-	}
-
-	tunnel.Touch()
-
-	if retryErr := s.proxyRequest(w, r, host, tunnel); retryErr != nil {
+	if retryErr := s.proxyRequest(w, r, host, next); retryErr != nil {
 		// Retry also failed, send error to client
-		log.Printf("[http] [%s] Retry proxy error: %v", host, retryErr)
-		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %v", host, retryErr), http.StatusBadGateway)
+		log.Printf("[http] [%s] Retry proxy error: %.1000v", host, retryErr)
+		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %.1000v", host, retryErr), http.StatusBadGateway)
 	}
 }
 
@@ -179,21 +177,6 @@ func isSafeToRepeat(r *http.Request) bool {
 		return r.ContentLength == 0
 	}
 	return false
-}
-
-// startTunnel starts tun unless it is running. If another request saw it fail after the
-// manager handed it out, the manager has a replacement, which is started instead.
-func (s *Server) startTunnel(ctx context.Context, host string, tun tunnelmgr.TunnelHandle) (tunnelmgr.TunnelHandle, error) {
-	if tun.IsRunning() {
-		return tun, nil
-	}
-	err := tun.Start(ctx)
-	if errors.Is(err, tunnelmgr.ErrTunnelFailed) {
-		if tun, err = s.manager.GetOrCreateTunnel(host, "http"); err == nil {
-			err = tun.Start(ctx)
-		}
-	}
-	return tun, err
 }
 
 // proxyRequest forwards the HTTP request to the tunnel's local port.
@@ -217,14 +200,7 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, host strin
 			pr.SetXForwarded()
 			pr.Out.Header.Set("X-Forwarded-Proto", scheme)
 		},
-	}
-
-	if s.isDynamicHost(host) {
-		proxy.ModifyResponse = stripCookieDomains
-	}
-
-	if scheme == "https" {
-		proxy.Transport = httpsBackendTransport
+		Transport: backendTransport,
 	}
 
 	var proxyErr error
@@ -234,8 +210,23 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, host strin
 		// whether to retry or report the error.
 	}
 
-	tun.Acquire()
-	defer tun.Release()
+	// A new connection makes the port-forward open a stream, which fails the tunnel, and with it
+	// this request, if the port-forward is black-holed. Once per request: a healthy backend gets
+	// an empty connection, and a draining one that refuses it ends the whole port-forward.
+	probe := time.AfterFunc(s.backendProbeDelay, func() {
+		if conn, err := net.DialTimeout("tcp", targetURL.Host, time.Second); err == nil {
+			_ = conn.Close()
+		}
+	})
+	defer probe.Stop()
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		probe.Stop() // the port-forward works, so don't risk a long response or a WebSocket
+		if s.isDynamicHost(host) {
+			return stripCookieDomains(resp)
+		}
+		return nil
+	}
+
 	proxy.ServeHTTP(w, r)
 
 	return proxyErr

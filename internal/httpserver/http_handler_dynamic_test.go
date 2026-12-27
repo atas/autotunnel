@@ -1,14 +1,18 @@
 package httpserver
 
 import (
+	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/atas/autotunnel/internal/config"
+	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
 
 const (
@@ -30,10 +34,10 @@ func newDynamicTestServer(t *testing.T, backend http.HandlerFunc) (*Server, *moc
 		"static.localhost": {Context: "c", Namespace: "n", Service: "s", Port: 80},
 		testPinnedHost:     {Context: "c", Namespace: "n", Service: "s", Port: 80},
 	}
-	mgr := &mockManager{tunnel: &mockTunnel{
+	mgr := newMockManager(&mockTunnel{
 		running:   true,
 		localPort: ts.Listener.Addr().(*net.TCPAddr).Port,
-	}}
+	})
 	return NewServer(cfg, mgr), mgr
 }
 
@@ -171,6 +175,13 @@ func TestServer_ServeHTTP_DynamicHostRequestCheck(t *testing.T) {
 			want:    http.StatusOK,
 		},
 		{
+			name:    "static route is matched in any case",
+			method:  "POST",
+			host:    strings.ToUpper(testPinnedHost) + ":8989",
+			headers: crossSiteFormPost,
+			want:    http.StatusOK,
+		},
+		{
 			name:    "static route wins over a matching dynamic pattern",
 			method:  "POST",
 			host:    testPinnedHost + ":8989",
@@ -201,8 +212,8 @@ func TestServer_ServeHTTP_DynamicHostRequestCheck(t *testing.T) {
 			if w.Code != tt.want {
 				t.Errorf("status = %d, want %d", w.Code, tt.want)
 			}
-			if tt.want == http.StatusForbidden && (len(mgr.getCalls) != 0 || backendHit.Load()) {
-				t.Errorf("refused request reached manager %v, backend %v", mgr.getCalls, backendHit.Load())
+			if tt.want == http.StatusForbidden && (len(mgr.getCalls()) != 0 || backendHit.Load()) {
+				t.Errorf("refused request reached manager %v, backend %v", mgr.getCalls(), backendHit.Load())
 			}
 			if tt.want == http.StatusOK && !backendHit.Load() {
 				t.Error("allowed request did not reach the backend")
@@ -296,5 +307,53 @@ func TestServer_ServeHTTP_DynamicWebSocketSameOrigin(t *testing.T) {
 	}
 	if got := resp.Header.Get("Set-Cookie"); got != "tossed=1" {
 		t.Errorf("Set-Cookie = %q, want the Domain attribute stripped", got)
+	}
+}
+
+// dynamicManager creates one tunnel per hostname with the route's scheme, as the manager does.
+type dynamicManager struct {
+	port    int
+	tunnels map[string]*mockTunnel
+}
+
+func (m *dynamicManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle, error) {
+	tun, ok := m.tunnels[hostname]
+	if !ok {
+		route, valid := tunnelmgr.ParseDynamicHostname(hostname, "k8s.localhost")
+		if !valid {
+			return nil, errors.New("no route")
+		}
+		tun = &mockTunnel{running: true, localPort: m.port, scheme: route.Scheme}
+		m.tunnels[hostname] = tun
+	}
+	tun.Acquire()
+	return tun, nil
+}
+
+// Opening a plain HTTP backend with https:// first used to leave a tunnel that spoke TLS to it.
+func TestDynamicHost_HTTPWorksAfterHTTPSAttempt(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer backend.Close()
+
+	cfg := testHTTPConfig()
+	cfg.HTTP.K8s.DynamicHost = "k8s.localhost"
+	mgr := &dynamicManager{port: listenerPort(backend.Listener), tunnels: make(map[string]*mockTunnel)}
+	server := NewServer(cfg, mgr)
+
+	client := dialThroughServer(t, server)
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := tls.Client(client, &tls.Config{ServerName: testDynamicHost, InsecureSkipVerify: true}).Handshake(); err == nil {
+		t.Fatal("TLS handshake with a plain HTTP backend succeeded")
+	}
+	if len(mgr.tunnels) != 1 {
+		t.Fatalf("tunnels after the https attempt = %d, want 1", len(mgr.tunnels))
+	}
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Host = testDynamicHost + ":8989"
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200: %s", w.Code, w.Body)
 	}
 }

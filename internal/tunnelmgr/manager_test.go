@@ -1,7 +1,10 @@
 package tunnelmgr
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +21,6 @@ type mockTunnel struct {
 	mu           sync.RWMutex
 	running      bool
 	stopped      bool
-	touched      bool
 	localPort    int
 	scheme       string
 	idleDuration time.Duration
@@ -54,7 +56,7 @@ func (m *mockTunnel) Stop() {
 	defer m.mu.Unlock()
 	m.running = false
 	m.stopped = true
-	m.state = tunnel.StateIdle
+	m.state = tunnel.StateStopped
 }
 
 func (m *mockTunnel) LocalPort() int {
@@ -65,15 +67,17 @@ func (m *mockTunnel) Scheme() string {
 	return m.scheme
 }
 
-func (m *mockTunnel) Touch() {
+func (m *mockTunnel) Acquire() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.touched = true
+	m.activeConns++
 }
 
-func (m *mockTunnel) Acquire() {}
-
-func (m *mockTunnel) Release() {}
+func (m *mockTunnel) Release() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activeConns--
+}
 
 func (m *mockTunnel) ActiveConns() int {
 	m.mu.RLock()
@@ -87,18 +91,10 @@ func (m *mockTunnel) IdleDuration() time.Duration {
 	return m.idleDuration
 }
 
-func (m *mockTunnel) LastError() error {
-	return nil
-}
-
 func (m *mockTunnel) State() tunnel.State {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.state
-}
-
-func (m *mockTunnel) Hostname() string {
-	return "mock.localhost"
 }
 
 func (m *mockTunnel) MarkFailed(err error) {
@@ -106,12 +102,6 @@ func (m *mockTunnel) MarkFailed(err error) {
 	defer m.mu.Unlock()
 	m.running = false
 	m.state = tunnel.StateFailed
-}
-
-func (m *mockTunnel) wasTouched() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.touched
 }
 
 func (m *mockTunnel) wasStopped() bool {
@@ -137,7 +127,7 @@ func TestGetOrCreateTunnel_UnknownHostname(t *testing.T) {
 	cfg := testConfig(map[string]config.K8sRouteConfig{})
 	m := NewManager(cfg)
 
-	_, err := m.GetOrCreateTunnel("unknown.localhost", "http")
+	_, err := m.GetOrCreateTunnel("unknown.localhost")
 
 	if err == nil {
 		t.Error("Expected error for unknown hostname")
@@ -156,10 +146,10 @@ func TestGetOrCreateTunnel_ReturnsExistingRunning(t *testing.T) {
 
 	// Inject a running mock tunnel
 	existingTunnel := newMockTunnel(true)
-	m.tunnels["test.localhost"] = existingTunnel
+	m.tunnels.byKey["test.localhost"] = existingTunnel
 
 	// Act
-	result, err := m.GetOrCreateTunnel("test.localhost", "http")
+	result, err := m.GetOrCreateTunnel("test.localhost")
 
 	// Assert
 	if err != nil {
@@ -168,8 +158,8 @@ func TestGetOrCreateTunnel_ReturnsExistingRunning(t *testing.T) {
 	if result != existingTunnel {
 		t.Error("Expected to return the existing tunnel")
 	}
-	if !existingTunnel.wasTouched() {
-		t.Error("Expected Touch() to be called on existing tunnel")
+	if got := existingTunnel.ActiveConns(); got != 1 {
+		t.Errorf("ActiveConns = %d, want 1: the tunnel is handed out acquired", got)
 	}
 }
 
@@ -183,23 +173,22 @@ func TestGetOrCreateTunnel_RemovesFailedTunnel(t *testing.T) {
 	// Inject a failed mock tunnel (should be replaced)
 	failedTunnel := newMockTunnel(false)
 	failedTunnel.state = tunnel.StateFailed // Failed state should trigger replacement
-	m.tunnels["test.localhost"] = failedTunnel
+	m.tunnels.byKey["test.localhost"] = failedTunnel
 
 	// Set up factory to return a new mock - factory receives nil k8s clients in this test
 	factoryCalled := false
 	newTunnel := newMockTunnel(false)
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		factoryCalled = true
 		return newTunnel
 	}
 
 	// Pre-populate k8s client cache to avoid real k8s client creation
-	m.ClientFactory().InjectClient(nil, "test", nil, nil)
+	m.clientFactory.InjectClient(nil, "test", nil, nil)
 
 	// Act
-	result, err := m.GetOrCreateTunnel("test.localhost", "http")
+	result, err := m.GetOrCreateTunnel("test.localhost")
 
 	// Assert
 	if err != nil {
@@ -211,52 +200,11 @@ func TestGetOrCreateTunnel_RemovesFailedTunnel(t *testing.T) {
 	if result != newTunnel {
 		t.Error("Expected to return a new tunnel, not the stopped one")
 	}
-	if _, exists := m.tunnels["test.localhost"]; !exists {
+	if got := newTunnel.ActiveConns(); got != 1 {
+		t.Errorf("ActiveConns = %d, want 1: the tunnel is handed out acquired", got)
+	}
+	if _, exists := m.tunnels.byKey["test.localhost"]; !exists {
 		t.Error("Expected new tunnel to be stored in map")
-	}
-}
-
-func TestActiveTunnels_CountsCorrectly(t *testing.T) {
-	cfg := testConfig(map[string]config.K8sRouteConfig{})
-	m := NewManager(cfg)
-
-	// No tunnels
-	if count := m.ActiveTunnels(); count != 0 {
-		t.Errorf("Expected 0 active tunnels, got %d", count)
-	}
-
-	// Add running and stopped tunnels
-	m.tunnels["running1.localhost"] = newMockTunnel(true)
-	m.tunnels["running2.localhost"] = newMockTunnel(true)
-	m.tunnels["stopped.localhost"] = newMockTunnel(false)
-
-	if count := m.ActiveTunnels(); count != 2 {
-		t.Errorf("Expected 2 active tunnels, got %d", count)
-	}
-}
-
-func TestListTunnels_ReturnsInfo(t *testing.T) {
-	cfg := testConfig(map[string]config.K8sRouteConfig{})
-	m := NewManager(cfg)
-
-	mock := newMockTunnel(true)
-	mock.localPort = 54321
-	mock.idleDuration = 5 * time.Minute
-	m.tunnels["test.localhost"] = mock
-
-	infos := m.ListTunnels()
-
-	if len(infos) != 1 {
-		t.Fatalf("Expected 1 tunnel info, got %d", len(infos))
-	}
-	if infos[0].Hostname != "test.localhost" {
-		t.Errorf("Expected hostname 'test.localhost', got %q", infos[0].Hostname)
-	}
-	if infos[0].LocalPort != 54321 {
-		t.Errorf("Expected port 54321, got %d", infos[0].LocalPort)
-	}
-	if infos[0].IdleDuration != 5*time.Minute {
-		t.Errorf("Expected idle duration 5m, got %v", infos[0].IdleDuration)
 	}
 }
 
@@ -277,24 +225,77 @@ func TestCleanupIdleTunnels_StopsIdleTunnels(t *testing.T) {
 	activeTunnel := newMockTunnel(true)
 	activeTunnel.idleDuration = 10 * time.Minute // < 30m timeout
 
-	m.tunnels["idle.localhost"] = idleTunnel
-	m.tunnels["active.localhost"] = activeTunnel
+	m.tunnels.byKey["idle.localhost"] = idleTunnel
+	m.tunnels.byKey["active.localhost"] = activeTunnel
 
 	// Act
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
 	m.cleanupIdleTunnels()
+	log.SetOutput(os.Stderr)
 
 	// Assert
 	if !idleTunnel.wasStopped() {
 		t.Error("Expected idle tunnel to be stopped")
 	}
+	if want := "Tunnel stopped: idle.localhost (idle for 1h0m0s)"; !strings.Contains(logs.String(), want) {
+		t.Errorf("logs = %q, want %q", logs.String(), want)
+	}
 	if activeTunnel.wasStopped() {
 		t.Error("Expected active tunnel to NOT be stopped")
 	}
-	if _, exists := m.tunnels["idle.localhost"]; exists {
+	if _, exists := m.tunnels.byKey["idle.localhost"]; exists {
 		t.Error("Expected idle tunnel to be removed from map")
 	}
-	if _, exists := m.tunnels["active.localhost"]; !exists {
+	if _, exists := m.tunnels.byKey["active.localhost"]; !exists {
 		t.Error("Expected active tunnel to remain in map")
+	}
+}
+
+// A connection still being routed while the config reloads must not open a tunnel under the
+// old config, as nothing would stop it any more.
+func TestGetOrCreate_RefusedAfterShutdown(t *testing.T) {
+	cfg := testConfig(map[string]config.K8sRouteConfig{
+		"test.localhost": {Context: "test", Namespace: "default", Service: "test", Port: 80},
+	})
+	cfg.TCP.K8s.Routes = map[int]config.TCPRouteConfig{
+		5432: {Context: "test", Namespace: "default", Service: "postgres", Port: 5432},
+	}
+	m := NewManager(cfg)
+	m.tunnelFactory = func(string, config.K8sRouteConfig, kubernetes.Interface, *rest.Config, bool) TunnelHandle {
+		t.Error("tunnel created after Shutdown")
+		return newMockTunnel(false)
+	}
+	m.Shutdown()
+	m.clientFactory.InjectClient(nil, "test", nil, nil)
+
+	if _, err := m.GetOrCreateTunnel("test.localhost"); err == nil {
+		t.Error("GetOrCreateTunnel after Shutdown should return an error")
+	}
+	if _, err := m.GetOrCreateTCPTunnel(5432); err == nil {
+		t.Error("GetOrCreateTCPTunnel after Shutdown should return an error")
+	}
+}
+
+func TestGetOrCreateTunnel_StaticRouteInAnyCase(t *testing.T) {
+	m := NewManager(testConfig(map[string]config.K8sRouteConfig{
+		"test.localhost": {Context: "test", Namespace: "default", Service: "test", Port: 80},
+	}))
+	m.tunnelFactory = func(string, config.K8sRouteConfig, kubernetes.Interface, *rest.Config, bool) TunnelHandle {
+		return newMockTunnel(false)
+	}
+	m.clientFactory.InjectClient(nil, "test", nil, nil)
+
+	lower, err := m.GetOrCreateTunnel("test.localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed, err := m.GetOrCreateTunnel("Test.LocalHost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mixed != lower {
+		t.Error("one route got two tunnels")
 	}
 }
 
@@ -306,9 +307,9 @@ func TestShutdown_StopsAllTunnels(t *testing.T) {
 	tunnel2 := newMockTunnel(true)
 	tunnel3 := newMockTunnel(false) // not running
 
-	m.tunnels["t1.localhost"] = tunnel1
-	m.tunnels["t2.localhost"] = tunnel2
-	m.tunnels["t3.localhost"] = tunnel3
+	m.tunnels.byKey["t1.localhost"] = tunnel1
+	m.tunnels.byKey["t2.localhost"] = tunnel2
+	m.tunnels.byKey["t3.localhost"] = tunnel3
 
 	// Start manager (starts the cleanup loop)
 	m.Start()
@@ -316,18 +317,20 @@ func TestShutdown_StopsAllTunnels(t *testing.T) {
 	// Shutdown
 	m.Shutdown()
 
-	// Assert running tunnels were stopped
+	// Tunnels that are not running are stopped too, as one could be starting
 	if !tunnel1.wasStopped() {
 		t.Error("Expected tunnel1 to be stopped")
 	}
 	if !tunnel2.wasStopped() {
 		t.Error("Expected tunnel2 to be stopped")
 	}
-	// tunnel3 was not running, so Stop() might not be called (depends on implementation)
+	if !tunnel3.wasStopped() {
+		t.Error("Expected tunnel3 to be stopped")
+	}
 
 	// Tunnels map should be cleared
-	if len(m.tunnels) != 0 {
-		t.Errorf("Expected tunnels map to be empty, got %d entries", len(m.tunnels))
+	if len(m.tunnels.byKey) != 0 {
+		t.Errorf("Expected tunnels map to be empty, got %d entries", len(m.tunnels.byKey))
 	}
 }
 
@@ -348,17 +351,16 @@ func TestGetOrCreateTunnel_DynamicRouteResolution(t *testing.T) {
 	// Set up factory to capture what config was used
 	var capturedConfig config.K8sRouteConfig
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		capturedConfig = cfg
 		return newMockTunnel(false)
 	}
 
 	// Pre-populate k8s client cache
-	m.ClientFactory().InjectClient(nil, "microk8s", nil, nil)
+	m.clientFactory.InjectClient(nil, "microk8s", nil, nil)
 
 	// Act - use dynamic hostname format
-	_, err := m.GetOrCreateTunnel("nginx-80.svc.default.ns.microk8s.cx.k8s.localhost", "http")
+	_, err := m.GetOrCreateTunnel("nginx-80.svc.default.ns.microk8s.cx.k8s.localhost")
 
 	// Assert
 	if err != nil {
@@ -385,45 +387,39 @@ func TestGetOrCreateTunnel_DynamicContextsAllowlist(t *testing.T) {
 		unknown = "nginx-80.svc.default.ns.neverbuilt.cx.k8s.localhost"
 	)
 
-	// HTTP passes "http" and TLS passthrough passes "https" through this same call
-	for _, scheme := range []string{"http", "https"} {
-		t.Run(scheme, func(t *testing.T) {
-			cfg := testConfig(map[string]config.K8sRouteConfig{})
-			cfg.HTTP.K8s.DynamicHost = "k8s.localhost"
-			cfg.HTTP.K8s.DynamicContexts = []string{"dev"}
-			m := NewManager(cfg)
+	cfg := testConfig(map[string]config.K8sRouteConfig{})
+	cfg.HTTP.K8s.DynamicHost = "k8s.localhost"
+	cfg.HTTP.K8s.DynamicContexts = []string{"dev"}
+	m := NewManager(cfg)
 
-			var created []string
-			m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-				clientset kubernetes.Interface, restConfig *rest.Config,
-				listenAddr string, verbose bool) TunnelHandle {
-				created = append(created, hostname)
-				return newMockTunnel(false)
-			}
+	var created []string
+	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
+		created = append(created, hostname)
+		return newMockTunnel(false)
+	}
 
-			// A cached client for prod means only the allowlist can refuse it
-			m.ClientFactory().InjectClient(nil, "dev", nil, nil)
-			m.ClientFactory().InjectClient(nil, "prod", nil, nil)
+	// A cached client for prod means only the allowlist can refuse it
+	m.clientFactory.InjectClient(nil, "dev", nil, nil)
+	m.clientFactory.InjectClient(nil, "prod", nil, nil)
 
-			if _, err := m.GetOrCreateTunnel(allowed, scheme); err != nil {
-				t.Errorf("allowed context: unexpected error: %v", err)
-			}
+	if _, err := m.GetOrCreateTunnel(allowed); err != nil {
+		t.Errorf("allowed context: unexpected error: %v", err)
+	}
 
-			_, err := m.GetOrCreateTunnel(refused, scheme)
-			if err == nil || !strings.Contains(err.Error(), "dynamic_contexts") {
-				t.Errorf("refused context: err = %v, want a dynamic_contexts error", err)
-			}
+	_, err := m.GetOrCreateTunnel(refused)
+	if err == nil || !strings.Contains(err.Error(), "dynamic_contexts") {
+		t.Errorf("refused context: err = %v, want a dynamic_contexts error", err)
+	}
 
-			// No cached client here: reaching the factory would fail with its own error
-			_, err = m.GetOrCreateTunnel(unknown, scheme)
-			if err == nil || strings.Contains(err.Error(), "k8s client") {
-				t.Errorf("unknown context: err = %v, want refusal before any client is built", err)
-			}
+	// No cached client here: reaching the factory would fail with its own error
+	_, err = m.GetOrCreateTunnel(unknown)
+	if err == nil || strings.Contains(err.Error(), "k8s client") {
+		t.Errorf("unknown context: err = %v, want refusal before any client is built", err)
+	}
 
-			if len(created) != 1 || created[0] != allowed {
-				t.Errorf("tunnels created = %v, want only %s", created, allowed)
-			}
-		})
+	if len(created) != 1 || created[0] != allowed {
+		t.Errorf("tunnels created = %v, want only %s", created, allowed)
 	}
 }
 
@@ -436,13 +432,12 @@ func TestGetOrCreateTunnel_DynamicContextsIgnoredForStaticRoutes(t *testing.T) {
 	cfg.HTTP.K8s.DynamicContexts = []string{"dev"}
 	m := NewManager(cfg)
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		return newMockTunnel(false)
 	}
-	m.ClientFactory().InjectClient(nil, "prod", nil, nil)
+	m.clientFactory.InjectClient(nil, "prod", nil, nil)
 
-	if _, err := m.GetOrCreateTunnel("prod.localhost", "http"); err != nil {
+	if _, err := m.GetOrCreateTunnel("prod.localhost"); err != nil {
 		t.Errorf("static route refused: %v", err)
 	}
 }
@@ -456,22 +451,31 @@ func TestCleanupIdleTunnels_EvictsNonRunningEntries(t *testing.T) {
 		tun := newMockTunnel(false)
 		tun.state = state
 		tun.idleDuration = idle
-		m.tunnels[hostname] = tun
+		m.tunnels.byKey[hostname] = tun
 	}
 	add("never-started.localhost", tunnel.StateIdle, time.Hour)
 	add("failed.localhost", tunnel.StateFailed, time.Hour)
 	add("starting.localhost", tunnel.StateStarting, time.Hour)
 	add("recent-failure.localhost", tunnel.StateFailed, time.Minute)
 
+	failedTCP := newMockTunnel(false)
+	failedTCP.state = tunnel.StateFailed
+	failedTCP.idleDuration = time.Hour
+	m.tcpTunnels.byKey[5432] = failedTCP
+
 	m.cleanupIdleTunnels()
 
+	if len(m.tcpTunnels.byKey) != 0 {
+		t.Error("expected the failed TCP tunnel to be evicted")
+	}
+
 	for _, gone := range []string{"never-started.localhost", "failed.localhost"} {
-		if _, exists := m.tunnels[gone]; exists {
+		if _, exists := m.tunnels.byKey[gone]; exists {
 			t.Errorf("expected %s to be evicted", gone)
 		}
 	}
 	for _, kept := range []string{"starting.localhost", "recent-failure.localhost"} {
-		if _, exists := m.tunnels[kept]; !exists {
+		if _, exists := m.tunnels.byKey[kept]; !exists {
 			t.Errorf("expected %s to stay", kept)
 		}
 	}
@@ -486,12 +490,11 @@ func TestManager_ConcurrentGetOrCreateTunnel(t *testing.T) {
 	m := NewManager(cfg)
 
 	// Pre-populate k8s client cache
-	m.ClientFactory().InjectClient(nil, "test", nil, nil)
+	m.clientFactory.InjectClient(nil, "test", nil, nil)
 
 	// Set up factory
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		return newMockTunnel(false)
 	}
 
@@ -503,11 +506,11 @@ func TestManager_ConcurrentGetOrCreateTunnel(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = m.GetOrCreateTunnel("test1.localhost", "http")
+			_, _ = m.GetOrCreateTunnel("test1.localhost")
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = m.GetOrCreateTunnel("test2.localhost", "http")
+			_, _ = m.GetOrCreateTunnel("test2.localhost")
 		}()
 	}
 
@@ -521,8 +524,8 @@ func TestManager_CleanupIdleTunnels_NoTunnels(t *testing.T) {
 	// Should not panic with empty tunnels map
 	m.cleanupIdleTunnels()
 
-	if len(m.tunnels) != 0 {
-		t.Errorf("Expected 0 tunnels, got %d", len(m.tunnels))
+	if len(m.tunnels.byKey) != 0 {
+		t.Errorf("Expected 0 tunnels, got %d", len(m.tunnels.byKey))
 	}
 }
 
@@ -535,12 +538,12 @@ func TestCleanupIdleTunnels_KeepsTunnelsWithActiveConnections(t *testing.T) {
 	httpTunnel := newMockTunnel(true)
 	httpTunnel.idleDuration = 60 * time.Minute
 	httpTunnel.activeConns = 1
-	m.tunnels["busy.localhost"] = httpTunnel
+	m.tunnels.byKey["busy.localhost"] = httpTunnel
 
 	tcpTunnel := newMockTunnel(true)
 	tcpTunnel.idleDuration = 60 * time.Minute
 	tcpTunnel.activeConns = 1
-	m.tcpTunnels[5432] = tcpTunnel
+	m.tcpTunnels.byKey[5432] = tcpTunnel
 
 	m.cleanupIdleTunnels()
 
@@ -550,10 +553,10 @@ func TestCleanupIdleTunnels_KeepsTunnelsWithActiveConnections(t *testing.T) {
 	if tcpTunnel.wasStopped() {
 		t.Error("TCP tunnel with an active connection should not be stopped")
 	}
-	if _, ok := m.tunnels["busy.localhost"]; !ok {
+	if _, ok := m.tunnels.byKey["busy.localhost"]; !ok {
 		t.Error("HTTP tunnel with an active connection should stay in the map")
 	}
-	if _, ok := m.tcpTunnels[5432]; !ok {
+	if _, ok := m.tcpTunnels.byKey[5432]; !ok {
 		t.Error("TCP tunnel with an active connection should stay in the map")
 	}
 
@@ -590,12 +593,12 @@ func TestManager_CleanupIdleTCPTunnels(t *testing.T) {
 	// Add idle TCP tunnel
 	idleTunnel := newMockTunnel(true)
 	idleTunnel.idleDuration = 60 * time.Minute // > 30m timeout (uses HTTP fallback)
-	m.tcpTunnels[5432] = idleTunnel
+	m.tcpTunnels.byKey[5432] = idleTunnel
 
 	// Active TCP tunnel
 	activeTunnel := newMockTunnel(true)
 	activeTunnel.idleDuration = 10 * time.Minute
-	m.tcpTunnels[3306] = activeTunnel
+	m.tcpTunnels.byKey[3306] = activeTunnel
 
 	// Act
 	m.cleanupIdleTunnels()
@@ -606,35 +609,6 @@ func TestManager_CleanupIdleTCPTunnels(t *testing.T) {
 	}
 	if activeTunnel.wasStopped() {
 		t.Error("Expected active TCP tunnel to NOT be stopped")
-	}
-}
-
-func TestManager_ListTunnels_Empty(t *testing.T) {
-	cfg := testConfig(map[string]config.K8sRouteConfig{})
-	m := NewManager(cfg)
-
-	infos := m.ListTunnels()
-
-	if len(infos) != 0 {
-		t.Errorf("Expected 0 tunnel infos, got %d", len(infos))
-	}
-}
-
-func TestManager_ActiveTunnels_MixedStates(t *testing.T) {
-	cfg := testConfig(map[string]config.K8sRouteConfig{})
-	m := NewManager(cfg)
-
-	// Add tunnels in various states
-	runningTunnel := newMockTunnel(true)
-	stoppedTunnel := newMockTunnel(false)
-
-	m.tunnels["running.localhost"] = runningTunnel
-	m.tunnels["stopped.localhost"] = stoppedTunnel
-
-	count := m.ActiveTunnels()
-
-	if count != 1 {
-		t.Errorf("Expected 1 active tunnel, got %d", count)
 	}
 }
 
@@ -649,14 +623,14 @@ func TestCleanupIdleTunnels_StopsTunnelThatJustStarted(t *testing.T) {
 	tun := newMockTunnel(false)
 	tun.state = tunnel.StateRunning
 	tun.idleDuration = 60 * time.Minute
-	m.tunnels["slow.localhost"] = tun
+	m.tunnels.byKey["slow.localhost"] = tun
 
 	m.cleanupIdleTunnels()
 
 	if !tun.wasStopped() {
 		t.Error("tunnel removed from the map without being stopped")
 	}
-	if _, ok := m.tunnels["slow.localhost"]; ok {
+	if _, ok := m.tunnels.byKey["slow.localhost"]; ok {
 		t.Error("idle tunnel should be removed from the map")
 	}
 }

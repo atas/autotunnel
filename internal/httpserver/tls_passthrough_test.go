@@ -1,75 +1,18 @@
 package httpserver
 
 import (
-	"context"
-	"errors"
+	"bufio"
+	"bytes"
+	"crypto/tls"
 	"io"
-	"net"
-	"sync"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/atas/autotunnel/internal/config"
-	"github.com/atas/autotunnel/internal/tunnel"
+	"github.com/atas/autotunnel/internal/testutil"
 	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
-
-// tlsMockTunnel implements tunnelmgr.TunnelHandle for TLS tests
-type tlsMockTunnel struct {
-	running     bool
-	localPort   int
-	startErr    error
-	startCalled bool
-	touchCalled bool
-}
-
-func (m *tlsMockTunnel) IsRunning() bool { return m.running }
-func (m *tlsMockTunnel) Start(ctx context.Context) error {
-	m.startCalled = true
-	if m.startErr != nil {
-		return m.startErr
-	}
-	m.running = true
-	return nil
-}
-func (m *tlsMockTunnel) Stop()                       {}
-func (m *tlsMockTunnel) LocalPort() int              { return m.localPort }
-func (m *tlsMockTunnel) Scheme() string              { return "https" }
-func (m *tlsMockTunnel) Touch()                      { m.touchCalled = true }
-func (m *tlsMockTunnel) IdleDuration() time.Duration { return 0 }
-func (m *tlsMockTunnel) State() tunnel.State         { return tunnel.StateRunning }
-func (m *tlsMockTunnel) LastError() error            { return nil }
-func (m *tlsMockTunnel) Hostname() string            { return "mock.localhost" }
-func (m *tlsMockTunnel) MarkFailed(err error)        { m.running = false }
-
-// tlsMockManager implements Manager interface for TLS tests
-type tlsMockManager struct {
-	mu         sync.Mutex
-	tunnel     tunnelmgr.TunnelHandle
-	err        error
-	getCalls   []string
-	getSchemes []string
-}
-
-func (m *tlsMockManager) GetOrCreateTunnel(hostname string, scheme string) (tunnelmgr.TunnelHandle, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.getCalls = append(m.getCalls, hostname)
-	m.getSchemes = append(m.getSchemes, scheme)
-	return m.tunnel, m.err
-}
-
-func (m *tlsMockManager) GetCalls() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]string{}, m.getCalls...)
-}
-
-func (m *tlsMockManager) GetSchemes() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]string{}, m.getSchemes...)
-}
 
 func TestExtractSNI_EmptyData(t *testing.T) {
 	_, err := extractSNI([]byte{})
@@ -120,21 +63,6 @@ func TestExtractSNI_NotClientHello(t *testing.T) {
 	}
 }
 
-func TestExtractSNI_ValidClientHelloWithSNI(t *testing.T) {
-	// Generate a valid ClientHello with SNI
-	testSNI := "test.example.com"
-	clientHello := generateClientHello(testSNI)
-
-	sni, err := extractSNI(clientHello)
-	if err != nil {
-		t.Fatalf("extractSNI failed: %v", err)
-	}
-
-	if sni != testSNI {
-		t.Errorf("Expected SNI %q, got %q", testSNI, sni)
-	}
-}
-
 func TestExtractSNI_MultipleHosts(t *testing.T) {
 	testHosts := []string{
 		"localhost",
@@ -157,224 +85,146 @@ func TestExtractSNI_MultipleHosts(t *testing.T) {
 	}
 }
 
-func TestHandleTLSConnection_Success(t *testing.T) {
-	// Create a TLS backend using net.Pipe for simplicity
-	// We just need to verify the TLS passthrough extracts SNI and routes correctly
-	mockTun := &tlsMockTunnel{
-		running:   true,
-		localPort: 12345, // Dummy port - we won't actually connect
-	}
-	mockMgr := &tlsMockManager{tunnel: mockTun}
-
-	cfg := &config.Config{
-		Verbose: false,
-		HTTP: config.HTTPConfig{
-			ListenAddr: ":8989",
-		},
-	}
-
-	server := NewServer(cfg, mockMgr)
-
-	// Create a connection pair
-	client, serverConn := net.Pipe()
-	defer client.Close()
-	defer serverConn.Close()
-
-	// Create a ClientHello for our test SNI
-	testSNI := "test.localhost"
-	clientHello := generateClientHello(testSNI)
-
-	// Send ClientHello in a goroutine
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-
-		// Write ClientHello
-		_, err := client.Write(clientHello)
-		if err != nil {
-			return
-		}
-
-		// Close after a short delay to allow handling
-		time.Sleep(100 * time.Millisecond)
-		client.Close()
-	}()
-
-	// Handle the connection
-	pc := newPeekConn(serverConn)
-	handlerDone := make(chan struct{})
-	go func() {
-		defer close(handlerDone)
-		server.handleTLSConnection(pc)
-	}()
-
-	// Wait for both client and handler to complete
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Test timed out waiting for client")
-	}
-
-	select {
-	case <-handlerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Test timed out waiting for handler")
-	}
-
-	// Verify manager was called with correct hostname
-	calls := mockMgr.GetCalls()
-	if len(calls) != 1 || calls[0] != testSNI {
-		t.Errorf("Expected GetOrCreateTunnel called with %q, got %v", testSNI, calls)
-	}
-
-	// Verify scheme was https for TLS
-	schemes := mockMgr.GetSchemes()
-	if len(schemes) > 0 && schemes[0] != "https" {
-		t.Errorf("Expected scheme 'https', got %q", schemes[0])
+// The name is written to logs and to the error page, so nothing a hostname can't
+// have may come through, and the error must not repeat it either.
+func TestExtractSNI_InvalidName(t *testing.T) {
+	for name, sni := range map[string]string{
+		"empty":           "",
+		"newline":         "a.localhost\nFAKE LOG LINE",
+		"terminal escape": "a\x1b[2Jb.localhost",
+		"space":           "a b.localhost",
+		"non-ASCII":       "a\u009b.localhost",
+		"over-long":       strings.Repeat("a", 256),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := extractSNI(generateClientHello(sni))
+			if err == nil {
+				t.Fatalf("extractSNI = %q, want an error", got)
+			}
+			if sni != "" && strings.Contains(err.Error(), sni) {
+				t.Errorf("error repeats the name: %q", err)
+			}
+		})
 	}
 }
 
-func TestHandleTLSConnection_UnknownSNI(t *testing.T) {
-	mockMgr := &tlsMockManager{
-		err: errors.New("no route configured"),
-	}
-
-	cfg := &config.Config{
-		Verbose: false,
-		HTTP: config.HTTPConfig{
-			ListenAddr: ":8989",
-		},
-	}
-
-	server := NewServer(cfg, mockMgr)
-
-	client, serverConn := net.Pipe()
-	defer serverConn.Close()
-
-	testSNI := "unknown.localhost"
-	clientHello := generateClientHello(testSNI)
-
-	// Write ClientHello and immediately close
+// unansweringBackend reads size bytes of each connection and closes it without an answer. It
+// reports when it has the first byte.
+func unansweringBackend(t *testing.T, size int) (port int, started <-chan struct{}) {
+	t.Helper()
+	port, l := testutil.HoldPort(t)
+	ch := make(chan struct{}, 2)
 	go func() {
-		_, _ = client.Write(clientHello)
-		time.Sleep(50 * time.Millisecond)
-		client.Close()
-	}()
-
-	pc := newPeekConn(serverConn)
-	server.handleTLSConnection(pc)
-
-	// Should have tried to look up the unknown host
-	if len(mockMgr.getCalls) != 1 || mockMgr.getCalls[0] != testSNI {
-		t.Errorf("Expected lookup for %q, got %v", testSNI, mockMgr.getCalls)
-	}
-}
-
-func TestHandleTLSConnection_TunnelStartError(t *testing.T) {
-	mockTun := &tlsMockTunnel{
-		running:  false,
-		startErr: errors.New("failed to start tunnel"),
-	}
-	mockMgr := &tlsMockManager{tunnel: mockTun}
-
-	cfg := &config.Config{
-		Verbose: false,
-		HTTP: config.HTTPConfig{
-			ListenAddr: ":8989",
-		},
-	}
-
-	server := NewServer(cfg, mockMgr)
-
-	client, serverConn := net.Pipe()
-	defer serverConn.Close()
-
-	testSNI := "test.localhost"
-	clientHello := generateClientHello(testSNI)
-
-	go func() {
-		_, _ = client.Write(clientHello)
-		time.Sleep(50 * time.Millisecond)
-		client.Close()
-	}()
-
-	pc := newPeekConn(serverConn)
-	server.handleTLSConnection(pc)
-
-	if !mockTun.startCalled {
-		t.Error("Expected Start() to be called for non-running tunnel")
-	}
-}
-
-func TestBidirectionalCopy(t *testing.T) {
-	// Test the bidirectional copy logic
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-
-	testData := []byte("test data from client to server")
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Client side - write and then close write
-	go func() {
-		defer wg.Done()
-		_, _ = client.Write(testData)
-		// Simulate closing write direction
-		if tc, ok := client.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		} else {
-			client.Close()
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.CopyN(io.Discard, conn, 1)
+			ch <- struct{}{}
+			_, _ = io.CopyN(io.Discard, conn, int64(size-1))
+			_ = conn.Close()
 		}
 	}()
+	return port, ch
+}
 
-	// Server side - read all data
-	var received []byte
-	go func() {
-		defer wg.Done()
-		received, _ = io.ReadAll(server)
-	}()
+// lostTunnel starts, and has failed by the time its connection ends. A port-forward only learns
+// that its pod is gone when the next connection opens a stream, and then drops that connection.
+type lostTunnel struct{ testutil.CountingTunnel }
 
-	wg.Wait()
+func (*lostTunnel) IsRunning() bool { return false }
 
-	if string(received) != string(testData) {
-		t.Errorf("Expected %q, got %q", testData, received)
+func TestHandleTLSConnection_RetriesOnReplacement(t *testing.T) {
+	hello := generateClientHello("test.localhost")
+	lostPort, _ := unansweringBackend(t, len(hello))
+	refusedPort, l := testutil.HoldPort(t)
+	_ = l.Close()
+
+	for name, first := range map[string]tunnelmgr.TunnelHandle{
+		"tunnel lost without an answer": &lostTunnel{testutil.CountingTunnel{Port: lostPort}},
+		"dial refused":                  &testutil.CountingTunnel{Port: refusedPort},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mgr := newMockManager(first, &testutil.CountingTunnel{Port: echoBackend(t)})
+			client := dialThroughServer(t, NewServer(testHTTPConfig(), mgr))
+			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+
+			// The second write shows that the client can still send after the retry
+			for _, data := range [][]byte{hello, []byte("more")} {
+				if _, err := client.Write(data); err != nil {
+					t.Fatal(err)
+				}
+				got := make([]byte, len(data))
+				if _, err := io.ReadFull(client, got); err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("read %q, %v, want %q from the replacement", got, err, data)
+				}
+			}
+			if calls := mgr.getCalls(); len(calls) != 2 {
+				t.Errorf("GetOrCreateTunnel calls = %v, want 2", calls)
+			}
+			if got := first.ActiveConns(); got != 0 {
+				t.Errorf("first tunnel still counted: %d", got)
+			}
+		})
 	}
 }
 
-func TestForwardClientHello(t *testing.T) {
-	// Test that ClientHello bytes are correctly forwarded
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+// Only the last try answers the client, or the retry would have nobody to serve.
+func TestHandleTLSConnection_ErrorPageAfterFailedRetry(t *testing.T) {
+	refusedPort, l := testutil.HoldPort(t)
+	_ = l.Close()
+	mgr := newMockManager(&testutil.CountingTunnel{Port: refusedPort})
+	client := dialThroughServer(t, NewServer(testHTTPConfig(), mgr))
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
 
-	testSNI := "forward.test.com"
-	clientHello := generateClientHello(testSNI)
-
-	go func() {
-		_, _ = client.Write(clientHello)
-		client.Close()
-	}()
-
-	received := make([]byte, len(clientHello))
-	n, err := io.ReadFull(server, received)
+	tlsClient := tls.Client(client, &tls.Config{ServerName: "test.localhost", InsecureSkipVerify: true})
+	resp, err := http.ReadResponse(bufio.NewReader(tlsClient), nil) // does the handshake first
 	if err != nil {
-		t.Fatalf("Failed to read forwarded data: %v", err)
+		t.Fatalf("no error page: %v", err)
 	}
-
-	if n != len(clientHello) {
-		t.Errorf("Expected %d bytes, got %d", len(clientHello), n)
-	}
-
-	// Verify we can extract the same SNI from forwarded data
-	extractedSNI, err := extractSNI(received)
+	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatalf("Failed to extract SNI from forwarded data: %v", err)
+		t.Fatal(err)
 	}
-
-	if extractedSNI != testSNI {
-		t.Errorf("Expected SNI %q, got %q", testSNI, extractedSNI)
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "Failed to connect to backend") {
+		t.Errorf("error page = %d %q, want 502 with the dial error", resp.StatusCode, body)
+	}
+	if calls := mgr.getCalls(); len(calls) != 2 {
+		t.Errorf("GetOrCreateTunnel calls = %v, want 2", calls)
 	}
 }
 
+func TestHandleTLSConnection_DoesNotRetry(t *testing.T) {
+	hello := generateClientHello("test.localhost")
+
+	for name, tt := range map[string]struct {
+		running bool
+		more    string // sent after the hello, so replaying the hello alone would lose it
+	}{
+		"tunnel still running":          {running: true},
+		"client sent more than a hello": {more: "more"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			port, started := unansweringBackend(t, len(hello)+len(tt.more))
+			var tun tunnelmgr.TunnelHandle = &lostTunnel{testutil.CountingTunnel{Port: port}}
+			if tt.running {
+				tun = &testutil.CountingTunnel{Port: port}
+			}
+			mgr := newMockManager(tun)
+			client := dialThroughServer(t, NewServer(testHTTPConfig(), mgr))
+
+			if _, err := client.Write(hello); err != nil {
+				t.Fatal(err)
+			}
+			<-started // the hello has been read, so the rest comes separately
+			if _, err := client.Write([]byte(tt.more)); err != nil {
+				t.Fatal(err)
+			}
+			expectClosed(t, client)
+			if calls := mgr.getCalls(); len(calls) != 1 {
+				t.Errorf("GetOrCreateTunnel calls = %v, want 1", calls)
+			}
+		})
+	}
+}

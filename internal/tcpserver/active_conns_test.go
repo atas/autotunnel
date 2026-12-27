@@ -1,30 +1,14 @@
 package tcpserver
 
 import (
-	"context"
-	"fmt"
 	"io"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/atas/autotunnel/internal/testutil"
 	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
-
-type countingTunnel struct {
-	tunnelmgr.TunnelHandle
-	localPort int
-	active    atomic.Int32
-}
-
-func (c *countingTunnel) IsRunning() bool             { return true }
-func (c *countingTunnel) Start(context.Context) error { return nil }
-func (c *countingTunnel) LocalPort() int              { return c.localPort }
-func (c *countingTunnel) Touch()                      {}
-func (c *countingTunnel) Acquire()                    { c.active.Add(1) }
-func (c *countingTunnel) Release()                    { c.active.Add(-1) }
-func (c *countingTunnel) ActiveConns() int            { return int(c.active.Load()) }
 
 func TestHandleConnection_CountsConnectionWhileOpen(t *testing.T) {
 	backend, err := net.Listen("tcp", "127.0.0.1:0")
@@ -41,7 +25,7 @@ func TestHandleConnection_CountsConnectionWhileOpen(t *testing.T) {
 		_, _ = io.Copy(conn, conn)
 	}()
 
-	tun := &countingTunnel{localPort: backend.Addr().(*net.TCPAddr).Port}
+	tun := &testutil.CountingTunnel{Port: backend.Addr().(*net.TCPAddr).Port}
 	s := NewServer(testConfig(nil), &mockManager{tunnelToReturn: tun})
 
 	client, server := net.Pipe()
@@ -72,18 +56,6 @@ func TestHandleConnection_CountsConnectionWhileOpen(t *testing.T) {
 	}
 }
 
-type staleTunnel struct {
-	tunnelmgr.TunnelHandle
-	active atomic.Int32
-}
-
-func (s *staleTunnel) IsRunning() bool { return false }
-func (s *staleTunnel) Start(context.Context) error {
-	return fmt.Errorf("%w: port-forward died", tunnelmgr.ErrTunnelFailed)
-}
-func (s *staleTunnel) Acquire() { s.active.Add(1) }
-func (s *staleTunnel) Release() { s.active.Add(-1) }
-
 type seqManager struct {
 	mockManager
 	tunnels []tunnelmgr.TunnelHandle
@@ -93,6 +65,7 @@ type seqManager struct {
 func (m *seqManager) GetOrCreateTCPTunnel(int) (tunnelmgr.TunnelHandle, error) {
 	t := m.tunnels[min(m.calls, len(m.tunnels)-1)]
 	m.calls++
+	t.Acquire()
 	return t, nil
 }
 
@@ -112,8 +85,8 @@ func TestHandleConnection_StaleFailedTunnelUsesReplacement(t *testing.T) {
 		_, _ = io.Copy(conn, conn)
 	}()
 
-	stale := &staleTunnel{}
-	fresh := &countingTunnel{localPort: backend.Addr().(*net.TCPAddr).Port}
+	stale := &testutil.StaleTunnel{}
+	fresh := &testutil.CountingTunnel{Port: backend.Addr().(*net.TCPAddr).Port}
 	s := NewServer(testConfig(nil), &seqManager{tunnels: []tunnelmgr.TunnelHandle{stale, fresh}})
 
 	client, server := net.Pipe()
@@ -134,7 +107,7 @@ func TestHandleConnection_StaleFailedTunnelUsesReplacement(t *testing.T) {
 	if got := fresh.ActiveConns(); got != 1 {
 		t.Errorf("replacement ActiveConns = %d, want 1", got)
 	}
-	if got := stale.active.Load(); got != 0 {
+	if got := stale.ActiveConns(); got != 0 {
 		t.Errorf("failed tunnel still counted: %d", got)
 	}
 
