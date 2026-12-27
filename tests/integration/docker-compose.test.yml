@@ -57,7 +57,7 @@ services:
       start_period: 90s
 
   test:
-    image: golang:1.26.12-alpine
+    image: golang:1.27.5-alpine
     depends_on:
       kind:
         condition: service_healthy
