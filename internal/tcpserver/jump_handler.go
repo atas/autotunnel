@@ -181,6 +181,8 @@ func (c *connReadWriter) Read(p []byte) (int, error) {
 		c.startGrace()
 	} else if err != nil {
 		c.cancel()
+	} else {
+		c.extendGrace()
 	}
 	return n, err
 }
@@ -191,11 +193,7 @@ func (c *connReadWriter) Write(p []byte) (int, error) {
 		c.cancel()
 		return n, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.grace != nil {
-		c.grace.Reset(c.graceDur)
-	}
+	c.extendGrace()
 	return n, nil
 }
 
@@ -218,6 +216,15 @@ func (c *connReadWriter) startGrace() {
 	defer c.mu.Unlock()
 	if c.grace == nil {
 		c.grace = time.AfterFunc(c.graceDur, c.cancel)
+	}
+}
+
+// extendGrace restarts the grace period, if there is one, because data has moved.
+func (c *connReadWriter) extendGrace() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.grace != nil {
+		c.grace.Reset(c.graceDur)
 	}
 }
 

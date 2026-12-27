@@ -456,33 +456,50 @@ func TestConnReadWriter_EOFWaitsForGrace(t *testing.T) {
 	}
 }
 
-func TestConnReadWriter_WritesExtendGrace(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-	go func() { _, _ = io.Copy(io.Discard, client) }()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	grace := 500 * time.Millisecond
-	crw := &connReadWriter{conn: server, ctx: ctx, cancel: cancel, graceDur: grace}
-	crw.startGrace()
-
-	// A response that keeps flowing outlives the grace period
-	for start := time.Now(); time.Since(start) < 2*grace; time.Sleep(grace / 10) {
-		if _, err := crw.Write([]byte("x")); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		if ctx.Err() != nil {
-			t.Fatal("Connection ended while data was still flowing")
-		}
+func TestConnReadWriter_TrafficExtendsGrace(t *testing.T) {
+	tests := []struct {
+		name     string
+		transfer func(crw *connReadWriter, client net.Conn) error // one byte
+	}{
+		{"response", func(crw *connReadWriter, client net.Conn) error {
+			go func() { _, _ = client.Read(make([]byte, 1)) }()
+			_, err := crw.Write([]byte("x"))
+			return err
+		}},
+		{"upload", func(crw *connReadWriter, client net.Conn) error {
+			go func() { _, _ = client.Write([]byte("x")) }()
+			_, err := crw.Read(make([]byte, 1))
+			return err
+		}},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer client.Close()
+				defer server.Close()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
 
-	select {
-	case <-ctx.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("Grace period never ended the connection once data stopped")
+				crw := &connReadWriter{conn: server, ctx: ctx, cancel: cancel, graceDur: jumpCloseGrace}
+				crw.startGrace()
+
+				for range 5 {
+					time.Sleep(jumpCloseGrace - time.Second)
+					if ctx.Err() != nil {
+						t.Fatal("Connection ended while data was still flowing")
+					}
+					if err := tt.transfer(crw, client); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				time.Sleep(jumpCloseGrace + time.Second)
+				if ctx.Err() == nil {
+					t.Error("Grace period never ended the connection once data stopped")
+				}
+			})
+		})
 	}
 }
 
