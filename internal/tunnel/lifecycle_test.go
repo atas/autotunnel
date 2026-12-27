@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ type fakeAPIServer struct {
 	dialDelay     atomic.Int64 // nanoseconds before each SPDY upgrade
 	rejectStreams atomic.Bool  // reset new streams, as a dying connection does
 	quietBackend  atomic.Bool  // accept connections, never send a byte
+	podGone       atomic.Bool  // report an error for each connection, as the kubelet does after a pod restart
 	dials         atomic.Int64
 
 	onServiceGet func(r *http.Request) // runs before each service lookup is answered
@@ -127,7 +129,14 @@ func (f *fakeAPIServer) portForward(w http.ResponseWriter, r *http.Request) {
 			return
 		case s := <-streams:
 			if s.Headers().Get(corev1.StreamType) == corev1.StreamTypeError {
+				if f.podGone.Load() {
+					_, _ = s.Write([]byte("container not running"))
+				}
 				s.Close() // closing it empty means "no error" to client-go
+				continue
+			}
+			if f.podGone.Load() {
+				s.Close()
 				continue
 			}
 			go f.serveData(s)
@@ -518,6 +527,32 @@ func TestTunnel_StreamFailureMarksTunnelFailed(t *testing.T) {
 	}
 }
 
+// A client that sees its connection end can come back at once. By then the tunnel must be failed,
+// or it is handed the same dying port-forward again.
+func TestTunnel_FailedBeforeClientSeesPodGone(t *testing.T) {
+	f := newFakeAPIServer(t)
+	f.podGone.Store(true)
+
+	for range 20 { // a race: without the fix, some attempts still get it right
+		tun := f.newTunnel()
+		if err := tun.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		conn := dialTunnel(t, tun)
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, err := conn.Read(make([]byte, 1))
+		state := tun.State()
+		tun.Stop()
+
+		if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("read = %v, want the connection to end", err)
+		}
+		if state != StateFailed {
+			t.Fatalf("state = %v when the client's connection ended, want %v", state, StateFailed)
+		}
+	}
+}
+
 // TUN-7: a backend that says nothing is not a dead port-forward. Silent servers,
 // client-first protocols and connections closed without a byte must leave it up.
 func TestTunnel_QuietBackendKeepsTunnelRunning(t *testing.T) {
@@ -573,6 +608,19 @@ func TestTunnel_AcquireRelease(t *testing.T) {
 	tun.Release()
 	if got := tun.ActiveConns(); got != 0 {
 		t.Errorf("ActiveConns = %d, want 0", got)
+	}
+}
+
+// client-go also closes the connection when a start fails, before it returns why. Start has to
+// report that reason, not the lost connection.
+func TestTunnel_ConnectionClosedWhileStarting(t *testing.T) {
+	stopChan := make(chan struct{})
+	tun := &Tunnel{hostname: "test.localhost", state: StateStarting, stopChan: stopChan}
+
+	tun.failForward(stopChan, errors.New("lost connection to pod"))
+
+	if tun.State() != StateStarting || tun.lastError != nil {
+		t.Errorf("state = %v, lastError = %v, want %v and none", tun.State(), tun.lastError, StateStarting)
 	}
 }
 

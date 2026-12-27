@@ -136,9 +136,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A failed dial means the port-forward's local listener is gone and the backend
 	// never saw the request, so get a fresh tunnel and send it again. Any other error
 	// can come from the backend, so it leaves the shared tunnel alone, and the request
-	// is only sent again if that is safe. A black-holed port-forward is caught by the
-	// tunnel itself, when it fails to open a stream, so the retry gets a fresh one. A
-	// request on a pooled connection opens no stream: the probe in proxyRequest does.
+	// is only sent again if that is safe. A black-holed port-forward, or one whose pod is
+	// gone, has been failed by the tunnel itself by now, so the retry gets a fresh one. That
+	// takes a new stream, and a request on a pooled connection opens none: the probe in
+	// proxyRequest does.
 	retry := isSafeToRepeat(r)
 	if isDialError(proxyErr) {
 		tunnel.MarkFailed(proxyErr)

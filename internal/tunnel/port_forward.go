@@ -112,9 +112,7 @@ func (t *Tunnel) createPortForwarder(podName string, targetPort int, stopChan, r
 
 	dialer := streamWatchingDialer{
 		Dialer: spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, req.URL()),
-		onStreamError: func(err error) {
-			t.failForward(stopChan, fmt.Errorf("port forward stream failed: %w", err))
-		},
+		onDead: func(err error) { t.failForward(stopChan, err) },
 	}
 
 	t.mu.Lock()
@@ -207,11 +205,11 @@ func (t *Tunnel) monitorErrors(errChan chan error, stopChan chan struct{}) {
 
 // failForward reports a problem with the port-forward that owns stopChan. It is
 // ignored if that port-forward was already stopped, so a late error from an old
-// one cannot fail its replacement.
+// one cannot fail its replacement. While the tunnel starts, Start reports the error.
 func (t *Tunnel) failForward(stopChan chan struct{}, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.stopChan != stopChan {
+	if t.stopChan != stopChan || t.state != StateRunning {
 		return
 	}
 	log.Printf("[%s] Port forward error: %v", t.hostname, err)
@@ -220,15 +218,22 @@ func (t *Tunnel) failForward(stopChan chan struct{}, err error) {
 	t.closeStopChan()
 }
 
-// streamWatchingDialer reports when a stream cannot be opened on the port-forward
-// connection. The far end acknowledges a new stream as soon as it arrives, before
+// streamWatchingDialer reports when the port-forward connection is dead, which shows in
+// two ways.
+//
+// A stream cannot be opened. The far end acknowledges a new stream as soon as it arrives, before
 // any bytes reach the backend, so a failure says the connection is dead and nothing
 // about how quiet or slow the backend is. client-go only logs it and keeps listening,
 // so without this a black-holed connection stays Running: every new connection waits
 // out the stream timeout and is dropped, and none of them gets a fresh tunnel.
+//
+// client-go closes the connection, because the far end reported that the pod is gone or
+// refused the connection. client-go does that before it closes the local connection, and
+// ForwardPorts returns some time after. So the tunnel has to fail on the close, or a client
+// that comes back at once gets the same dying tunnel. Closing it after a stop is ignored.
 type streamWatchingDialer struct {
 	httpstream.Dialer
-	onStreamError func(error)
+	onDead func(error)
 }
 
 func (d streamWatchingDialer) Dial(protocols ...string) (httpstream.Connection, string, error) {
@@ -236,18 +241,23 @@ func (d streamWatchingDialer) Dial(protocols ...string) (httpstream.Connection, 
 	if err != nil {
 		return nil, protocol, err
 	}
-	return streamWatchingConn{Connection: conn, onStreamError: d.onStreamError}, protocol, nil
+	return streamWatchingConn{Connection: conn, onDead: d.onDead}, protocol, nil
 }
 
 type streamWatchingConn struct {
 	httpstream.Connection
-	onStreamError func(error)
+	onDead func(error)
 }
 
 func (c streamWatchingConn) CreateStream(headers http.Header) (httpstream.Stream, error) {
 	stream, err := c.Connection.CreateStream(headers)
 	if err != nil {
-		c.onStreamError(err)
+		c.onDead(fmt.Errorf("port forward stream failed: %w", err))
 	}
 	return stream, err
+}
+
+func (c streamWatchingConn) Close() error {
+	c.onDead(portforward.ErrLostConnectionToPod)
+	return c.Connection.Close()
 }
