@@ -244,7 +244,7 @@ func (h *JumpHandler) discoverJumpPod(ctx context.Context) (podName string, cont
 		return "", "", fmt.Errorf("failed to get service %s: %w", h.route.Via.Service, err)
 	}
 
-	pod, err := k8sutil.FindReadyPod(ctx, h.clientset, h.route.Namespace, svc.Spec.Selector, h.route.Via.Service)
+	pod, err := k8sutil.FindReadyPod(ctx, h.clientset, svc)
 	if err != nil {
 		return "", "", err
 	}

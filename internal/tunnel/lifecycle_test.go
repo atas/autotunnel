@@ -73,7 +73,8 @@ func (f *fakeAPIServer) getService(w http.ResponseWriter, r *http.Request) {
 		f.onServiceGet(r)
 	}
 	writeJSON(w, corev1.Service{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns"},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{"app": "test"},
 			Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80)}},

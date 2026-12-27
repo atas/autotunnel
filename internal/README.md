@@ -516,7 +516,7 @@ sequenceDiagram
     caller->>svc: ResolveServicePort(svc, port)
     svc-->>caller: targetPort, portName
 
-    caller->>pod: FindReadyPod(ctx, clientset, ns, labels, svc)
+    caller->>pod: FindReadyPod(ctx, clientset, svc)
     pod->>k8s: List Pods (selector, Running)
     pod->>pod: Find first ready pod, avoiding ones being deleted
     pod-->>caller: *Pod

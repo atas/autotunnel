@@ -82,7 +82,7 @@ func (t *Tunnel) discoverTargetPod(ctx context.Context) (podName string, port in
 	// so we need to resolve to the actual container port
 	port, targetPortName := k8sutil.ResolveServicePort(svc, t.config.Port)
 
-	targetPod, err := k8sutil.FindReadyPod(ctx, t.clientset, t.config.Namespace, svc.Spec.Selector, t.config.Service)
+	targetPod, err := k8sutil.FindReadyPod(ctx, t.clientset, svc)
 	if err != nil {
 		return "", 0, err
 	}

@@ -9,29 +9,22 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// FindReadyPod finds a ready pod matching the given selector labels.
+// FindReadyPod finds a ready pod of the given service.
 // It returns an error if no pod is running. If none is ready, it falls back to a
 // running one, which might still work. A pod being deleted usually stays running and
 // ready for its grace period, so it is only used if there is nothing else.
-//
-// Parameters:
-//   - ctx: context for the API call
-//   - clientset: Kubernetes clientset
-//   - namespace: the namespace to search in
-//   - selectorLabels: label selector to match pods
-//   - serviceName: service name for error messages (optional, can be empty)
-func FindReadyPod(ctx context.Context, clientset kubernetes.Interface, namespace string, selectorLabels map[string]string, serviceName string) (*corev1.Pod, error) {
+func FindReadyPod(ctx context.Context, clientset kubernetes.Interface, svc *corev1.Service) (*corev1.Pod, error) {
 	// FormatLabelSelector turns this into "<none>", which the API server can't parse, and an
 	// empty selector would match every pod in the namespace.
-	if len(selectorLabels) == 0 {
-		return nil, fmt.Errorf("service %s has no selector, so it has no pods to forward to", serviceName)
+	if len(svc.Spec.Selector) == 0 {
+		return nil, fmt.Errorf("service %s has no selector, so it has no pods to forward to", svc.Name)
 	}
 
 	selector := metav1.FormatLabelSelector(&metav1.LabelSelector{
-		MatchLabels: selectorLabels,
+		MatchLabels: svc.Spec.Selector,
 	})
 
-	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+	pods, err := clientset.CoreV1().Pods(svc.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: selector,
 		FieldSelector: "status.phase=Running",
 	})
@@ -40,10 +33,7 @@ func FindReadyPod(ctx context.Context, clientset kubernetes.Interface, namespace
 	}
 
 	if len(pods.Items) == 0 {
-		if serviceName != "" {
-			return nil, fmt.Errorf("no running pods found for service %s", serviceName)
-		}
-		return nil, fmt.Errorf("no running pods found matching selector %s", selector)
+		return nil, fmt.Errorf("no running pods found for service %s", svc.Name)
 	}
 
 	best := &pods.Items[0]
