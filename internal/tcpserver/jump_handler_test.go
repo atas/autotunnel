@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
+	"github.com/atas/autotunnel/internal/testutil"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,17 +34,7 @@ import (
 )
 
 func TestNewJumpHandler(t *testing.T) {
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Service: "jump-svc",
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := jumpRoute(config.ViaConfig{Service: "jump-svc"})
 	clientset := fake.NewSimpleClientset()
 	verbose := true
 
@@ -70,18 +61,7 @@ func TestNewJumpHandler(t *testing.T) {
 }
 
 func TestJumpHandler_discoverJumpPod_DirectPod(t *testing.T) {
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod:       "my-jump-pod",
-			Container: "main",
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := jumpRoute(config.ViaConfig{Pod: "my-jump-pod", Container: "main"})
 
 	clientset := fake.NewSimpleClientset()
 	handler := NewJumpHandler(route, clientset, nil, false)
@@ -131,18 +111,7 @@ func TestJumpHandler_discoverJumpPod_ViaService(t *testing.T) {
 
 	clientset := fake.NewSimpleClientset(svc, pod)
 
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Service:   "jump-svc",
-			Container: "sidecar",
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := jumpRoute(config.ViaConfig{Service: "jump-svc", Container: "sidecar"})
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
@@ -162,17 +131,7 @@ func TestJumpHandler_discoverJumpPod_ViaService(t *testing.T) {
 func TestJumpHandler_discoverJumpPod_ServiceNotFound(t *testing.T) {
 	clientset := fake.NewSimpleClientset()
 
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Service: "nonexistent-svc",
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := jumpRoute(config.ViaConfig{Service: "nonexistent-svc"})
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
@@ -198,17 +157,7 @@ func TestJumpHandler_discoverJumpPod_NoPodsFound(t *testing.T) {
 
 	clientset := fake.NewSimpleClientset(svc)
 
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Service: "jump-svc",
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := jumpRoute(config.ViaConfig{Service: "jump-svc"})
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
@@ -536,43 +485,8 @@ func TestConnReadWriter_WritesExtendGrace(t *testing.T) {
 	}
 }
 
-func TestConnReadWriter_OnlyOneCancelOnMultipleErrors(t *testing.T) {
-	client, server := net.Pipe()
-	defer server.Close()
-	client.Close() // Close immediately to cause errors
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	crw := &connReadWriter{
-		conn:   server,
-		ctx:    ctx,
-		cancel: cancel,
-		once:   sync.Once{},
-	}
-
-	buf := make([]byte, 10)
-
-	// Multiple reads should not panic (once ensures single cancel)
-	for i := 0; i < 3; i++ {
-		_, _ = crw.Read(buf)
-	}
-
-	// If we reach here without panic, sync.Once worked correctly
-}
-
 func TestJumpHandler_HandleConnection_NoRestConfig(t *testing.T) {
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod: "jump-pod",
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := jumpRoute(config.ViaConfig{Pod: "jump-pod"})
 
 	// Create fake clientset that will return error on exec
 	clientset := fake.NewSimpleClientset()
@@ -606,18 +520,7 @@ func TestJumpHandler_HandleConnection_NoRestConfig(t *testing.T) {
 
 func TestJumpHandler_ensureJumpPodExists_NoCreateConfig(t *testing.T) {
 	// When no create config is set, ensureJumpPodExists should be a no-op
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod: "my-jump-pod",
-			// No Create config
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := jumpRoute(config.ViaConfig{Pod: "my-jump-pod"})
 
 	clientset := fake.NewSimpleClientset()
 	handler := NewJumpHandler(route, clientset, nil, false)
@@ -640,20 +543,7 @@ func TestJumpHandler_ensureJumpPodExists_PodAlreadyExists(t *testing.T) {
 
 	clientset := fake.NewSimpleClientset(existingPod)
 
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod: "autotunnel-jump",
-			Create: &config.CreateConfig{
-				Image: "alpine:3.19",
-			},
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := createRoute(0)
 
 	handler := NewJumpHandler(route, clientset, nil, true)
 
@@ -695,20 +585,7 @@ func TestJumpHandler_ensureJumpPodExists_CreatesPod(t *testing.T) {
 		return false, nil, nil
 	})
 
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod: "autotunnel-jump",
-			Create: &config.CreateConfig{
-				Image: "alpine:3.19",
-			},
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := createRoute(0)
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
@@ -723,20 +600,7 @@ func TestJumpHandler_ensureJumpPodExists_CreatesPod(t *testing.T) {
 }
 
 func TestJumpHandler_buildJumpPodSpec(t *testing.T) {
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod: "autotunnel-jump",
-			Create: &config.CreateConfig{
-				Image: "alpine:3.19",
-			},
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := createRoute(0)
 
 	handler := NewJumpHandler(route, nil, nil, false)
 	pod := handler.buildJumpPodSpec()
@@ -807,21 +671,8 @@ func TestJumpHandler_buildJumpPodSpec(t *testing.T) {
 
 func TestJumpHandler_buildJumpPodSpec_CustomCommand(t *testing.T) {
 	customCommand := []string{"tail", "-f", "/dev/null"}
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod: "autotunnel-jump",
-			Create: &config.CreateConfig{
-				Image:   "alpine:3.19",
-				Command: customCommand,
-			},
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := createRoute(0)
+	route.Via.Create.Command = customCommand
 
 	handler := NewJumpHandler(route, nil, nil, false)
 	pod := handler.buildJumpPodSpec()
@@ -855,20 +706,7 @@ func TestJumpHandler_discoverJumpPod_WithCreate(t *testing.T) {
 
 	clientset := fake.NewSimpleClientset(existingPod)
 
-	route := config.JumpRouteConfig{
-		Context:   "test-context",
-		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod: "autotunnel-jump",
-			Create: &config.CreateConfig{
-				Image: "alpine:3.19",
-			},
-		},
-		Target: config.TargetConfig{
-			Host: "database.internal",
-			Port: 5432,
-		},
-	}
+	route := createRoute(0)
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
@@ -892,16 +730,20 @@ func readyPodStatus() corev1.PodStatus {
 	}
 }
 
-func createRoute(timeout time.Duration) config.JumpRouteConfig {
+func jumpRoute(via config.ViaConfig) config.JumpRouteConfig {
 	return config.JumpRouteConfig{
 		Context:   "test-context",
 		Namespace: "test-ns",
-		Via: config.ViaConfig{
-			Pod:    "autotunnel-jump",
-			Create: &config.CreateConfig{Image: "alpine:3.19", Timeout: timeout},
-		},
-		Target: config.TargetConfig{Host: "database.internal", Port: 5432},
+		Via:       via,
+		Target:    config.TargetConfig{Host: "database.internal", Port: 5432},
 	}
+}
+
+func createRoute(timeout time.Duration) config.JumpRouteConfig {
+	return jumpRoute(config.ViaConfig{
+		Pod:    "autotunnel-jump",
+		Create: &config.CreateConfig{Image: "alpine:3.19", Timeout: timeout},
+	})
 }
 
 func managedPod(status corev1.PodStatus) *corev1.Pod {
@@ -967,6 +809,27 @@ func TestJumpHandler_ensureJumpPodExists_WaitsForPendingPod(t *testing.T) {
 	}
 	if n := countActions(clientset, "delete") + countActions(clientset, "create"); n != 0 {
 		t.Errorf("a healthy pending pod must be left alone, got %d create/delete calls", n)
+	}
+}
+
+// One failed check while the pod starts must not end the wait.
+func TestJumpHandler_ensureJumpPodExists_LaterCheckMayFail(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	readyOnCreate(clientset)
+	gets := 0
+	clientset.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if gets++; gets == 2 {
+			return true, nil, fmt.Errorf("connection reset")
+		}
+		return false, nil, nil
+	})
+	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
+
+	if err := handler.ensureJumpPodExists(context.Background()); err != nil {
+		t.Fatalf("ensureJumpPodExists: %v", err)
+	}
+	if gets != 3 {
+		t.Errorf("got %d get calls, want 3", gets)
 	}
 }
 
@@ -1397,5 +1260,44 @@ func TestJumpHandler_HandleConnection_QuotesStderr(t *testing.T) {
 	_ = client.Close()
 	if err := <-done; err != nil {
 		t.Errorf("HandleConnection: %v", err)
+	}
+}
+
+// Whoever controls the jump container controls stderr, so it must not be able to fill the disk.
+func TestStderrLogger_LimitsLoggedSize(t *testing.T) {
+	for name, chunk := range map[string]string{
+		"large chunks": "broken pipe" + strings.Repeat("\x1b", 32*1024), // logged as \x1b, 4 times the size
+		"small chunks": "broken pipe\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := testutil.CaptureLog(t)
+			l := &stderrLogger{port: 5432, budget: maxStderrLog}
+
+			// Output that is not logged does not use up the budget
+			writeStderr(t, l, strings.Repeat("noise", maxStderrLog))
+			if logs.String() != "" {
+				t.Fatalf("logged without verbose: %.100q", logs.String())
+			}
+
+			for range 5000 {
+				writeStderr(t, l, chunk)
+			}
+			if !strings.Contains(logs.String(), `Connection error: "broken pipe`) {
+				t.Error("the connection error was not logged")
+			}
+			if n := len(logs.String()); n > 5*maxStderrLog {
+				t.Errorf("logged %d bytes, want at most %d", n, 5*maxStderrLog)
+			}
+			if n := strings.Count(logs.String(), "further stderr not logged"); n != 1 {
+				t.Errorf("said %d times that no more is logged, want once", n)
+			}
+		})
+	}
+}
+
+func writeStderr(t *testing.T, l *stderrLogger, s string) {
+	t.Helper()
+	if n, err := l.Write([]byte(s)); n != len(s) || err != nil {
+		t.Fatalf("Write() = %d, %v, want %d and no error", n, err, len(s))
 	}
 }

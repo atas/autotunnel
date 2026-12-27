@@ -280,6 +280,11 @@ sequenceDiagram
             jump->>jump: Select ready pod
         else Via Pod
             jump->>jump: Use pod name directly
+            opt via.create
+                loop Until the pod is ready
+                    jump->>k8s: Get Pod, create it if missing
+                end
+            end
         end
         jump->>k8s: POST /exec (socat/nc command)
         jump->>jump: Stream via SPDY
@@ -513,19 +518,12 @@ sequenceDiagram
     pod->>k8s: List Pods (selector, Running)
     pod->>pod: Find first ready pod, avoiding ones being deleted
     pod-->>caller: *Pod
-
-    caller->>pod: WaitForPodReady(ctx, clientset, ns, name, timeout)
-    loop Poll until ready
-        pod->>k8s: Get Pod
-        pod->>pod: Check Ready condition
-    end
-    pod-->>caller: nil or error
 ```
 
 | File | Purpose |
 |------|---------|
 | `client.go` | `ClientFactory` - caches Kubernetes clients per kubeconfig files and context, rebuilt when the files change |
-| `pod.go` | `FindReadyPod()`, `WaitForPodReady()` - pod discovery utilities |
+| `pod.go` | `FindReadyPod()`, `IsPodReady()` - pod discovery utilities |
 | `service.go` | `GetService()`, `ResolveServicePort()`, `ResolveNamedPort()` - service utilities |
 
 ---

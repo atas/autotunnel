@@ -29,8 +29,12 @@ import (
 // that wait. socat gets the same value as its -t.
 const jumpCloseGrace = 30 * time.Second
 
-// jumpPodPollInterval is how often a pod being deleted is checked for removal.
+// jumpPodPollInterval is how often a jump pod that is not ready yet is checked.
 const jumpPodPollInterval = 1 * time.Second
+
+// maxStderrLog is how much of a connection's stderr is logged. The jump container writes it, so
+// without a limit it could fill the disk.
+const maxStderrLog = 16 * 1024
 
 // JumpHandler forwards TCP via kubectl exec + socat into a pod.
 // Used for reaching VPC-internal services like RDS through a jump pod.
@@ -102,29 +106,6 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 		return fmt.Errorf("failed to create executor: %w", err)
 	}
 
-	stderrReader, stderrWriter := io.Pipe()
-	defer stderrWriter.Close() // ensures cleanup even on panic
-
-	go func() {
-		defer stderrReader.Close()
-		buf := make([]byte, 4096)
-		for {
-			n, err := stderrReader.Read(buf)
-			if n > 0 {
-				stderrMsg := strings.TrimSpace(string(buf[:n]))
-				// Log connection errors non-verbose (these are important)
-				if isConnectionError(stderrMsg) {
-					log.Printf("[jump:%d] Connection error: %q", localPort, stderrMsg)
-				} else if h.verbose {
-					log.Printf("[jump:%d] stderr: %q", localPort, stderrMsg)
-				}
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -137,7 +118,7 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 	err = exec.StreamWithContext(execCtx, remotecommand.StreamOptions{
 		Stdin:  connWrapper,
 		Stdout: connWrapper,
-		Stderr: stderrWriter,
+		Stderr: &stderrLogger{port: localPort, verbose: h.verbose, budget: maxStderrLog},
 	})
 
 	if err != nil {
@@ -153,11 +134,37 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 	return nil
 }
 
+// stderrLogger logs the stderr of a jump connection until its budget is used up, and then drops it.
+// Write never fails, as that would end the copy that keeps the stream draining.
+type stderrLogger struct {
+	port    int
+	verbose bool
+	budget  int // bytes left to log
+}
+
+func (l *stderrLogger) Write(p []byte) (int, error) {
+	if l.budget <= 0 {
+		return len(p), nil
+	}
+	msg := strings.TrimSpace(string(p))
+	kind := "stderr"
+	if isConnectionError(msg) {
+		kind = "Connection error" // important, so logged without verbose too
+	} else if !l.verbose {
+		return len(p), nil
+	}
+	line := fmt.Sprintf("[jump:%d] %s: %q", l.port, kind, msg[:min(len(msg), l.budget)])
+	log.Print(line)
+	if l.budget -= len(line); l.budget <= 0 {
+		log.Printf("[jump:%d] further stderr not logged", l.port)
+	}
+	return len(p), nil
+}
+
 type connReadWriter struct {
 	conn     net.Conn
 	ctx      context.Context
 	cancel   context.CancelFunc
-	once     sync.Once
 	graceDur time.Duration
 
 	mu    sync.Mutex
@@ -176,7 +183,7 @@ func (c *connReadWriter) Read(p []byte) (int, error) {
 		// client-go closes the remote stdin on EOF. The response can still come.
 		c.startGrace()
 	} else if err != nil {
-		c.once.Do(c.cancel)
+		c.cancel()
 	}
 	return n, err
 }
@@ -184,7 +191,7 @@ func (c *connReadWriter) Read(p []byte) (int, error) {
 func (c *connReadWriter) Write(p []byte) (int, error) {
 	n, err := c.conn.Write(p)
 	if err != nil {
-		c.once.Do(c.cancel)
+		c.cancel()
 		return n, err
 	}
 	c.mu.Lock()
@@ -289,12 +296,7 @@ func (h *JumpHandler) ensureJumpPodExists(ctx context.Context) error {
 	}
 	deadline := time.Now().Add(timeout)
 
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return fmt.Errorf("jump pod %s/%s not ready after %s", namespace, podName, timeout)
-		}
-
+	for first := true; ; first = false {
 		pod, err := pods.Get(ctx, podName, metav1.GetOptions{})
 		switch {
 		case errors.IsNotFound(err):
@@ -305,14 +307,16 @@ func (h *JumpHandler) ensureJumpPodExists(ctx context.Context) error {
 			}
 
 		case err != nil:
-			return fmt.Errorf("failed to check if pod exists: %w", err)
+			if first {
+				return fmt.Errorf("failed to check if pod exists: %w", err)
+			}
+			// It worked before, so this is likely to pass while the pod starts
+			if h.verbose {
+				log.Printf("[jump] Failed to check jump pod %s/%s: %v", namespace, podName, err)
+			}
 
 		case pod.DeletionTimestamp != nil:
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(jumpPodPollInterval):
-			}
+			// It can still report ready. Wait until it is gone.
 
 		case pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded:
 			// The name came from the user's config, so it may be someone else's pod
@@ -325,18 +329,17 @@ func (h *JumpHandler) ensureJumpPodExists(ctx context.Context) error {
 				return fmt.Errorf("failed to delete dead jump pod: %w", err)
 			}
 
-		default:
-			err := k8sutil.WaitForPodReady(ctx, h.clientset, namespace, podName, remaining)
-			if err == nil {
-				return nil
-			}
-			if ctx.Err() != nil {
-				return fmt.Errorf("jump pod not ready: %w", err)
-			}
-			// It timed out, or the pod failed or went away meanwhile: check again.
-			if h.verbose {
-				log.Printf("[jump] Jump pod %s/%s: %v", namespace, podName, err)
-			}
+		case k8sutil.IsPodReady(pod):
+			return nil
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("jump pod %s/%s not ready after %s", namespace, podName, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(jumpPodPollInterval):
 		}
 	}
 }
