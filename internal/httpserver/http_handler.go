@@ -123,7 +123,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[http] [%s] Proxy error: %v", host, proxyErr)
+	// The backend controls this text, which can quote megabytes of a malformed header
+	log.Printf("[http] [%s] Proxy error: %.1000v", host, proxyErr)
 
 	// A failed dial means the port-forward's local listener is gone and the backend
 	// never saw the request, so get a fresh tunnel and send it again. Any other error
@@ -138,7 +139,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		retry = true
 	}
 	if !retry {
-		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %v", host, proxyErr), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %.1000v", host, proxyErr), http.StatusBadGateway)
 		return
 	}
 	log.Printf("[http] [%s] Retrying", host)
@@ -153,8 +154,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if retryErr := s.proxyRequest(w, r, host, next); retryErr != nil {
 		// Retry also failed, send error to client
-		log.Printf("[http] [%s] Retry proxy error: %v", host, retryErr)
-		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %v", host, retryErr), http.StatusBadGateway)
+		log.Printf("[http] [%s] Retry proxy error: %.1000v", host, retryErr)
+		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %.1000v", host, retryErr), http.StatusBadGateway)
 	}
 }
 

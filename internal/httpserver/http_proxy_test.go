@@ -327,6 +327,39 @@ func TestServeHTTP_DroppedConnectionKeepsTunnel(t *testing.T) {
 	}
 }
 
+// net/http quotes a malformed header line in its error, up to the 10 MB limit on headers.
+func TestServeHTTP_LimitsBackendErrorText(t *testing.T) {
+	logs := testutil.CaptureLog(t)
+	port, l := testutil.HoldPort(t)
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = http.ReadRequest(bufio.NewReader(conn))
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nX"+strings.Repeat("\x01", 1<<20)+"\r\n\r\n")
+			_ = conn.Close()
+		}
+	}()
+
+	server := NewServer(testHTTPConfig(), newMockManager(runningTunnel(port)))
+	// A POST fails at once, a GET after a retry
+	for _, method := range []string{http.MethodPost, http.MethodGet} {
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, httptest.NewRequest(method, "http://test.localhost/", nil))
+		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "malformed MIME header") {
+			t.Errorf("%s: response = %d %.200q, want 502 with the error", method, w.Code, w.Body)
+		}
+		if w.Body.Len() > 2000 {
+			t.Errorf("%s: response body has %d bytes", method, w.Body.Len())
+		}
+	}
+	if got := len(logs.String()); got > 5000 {
+		t.Errorf("logged %d bytes", got)
+	}
+}
+
 // A request body that turns out to be invalid is the client's fault, not the
 // port-forward dropping the connection.
 func TestServeHTTP_BadRequestBodyKeepsTunnel(t *testing.T) {
