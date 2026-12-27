@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,372 +14,61 @@ import (
 	"github.com/atas/autotunnel/internal/testutil"
 )
 
-// TestConfigWatcher_DetectsFileChanges verifies the watcher detects config file changes
 func TestConfigWatcher_DetectsFileChanges(t *testing.T) {
 	t.Parallel()
-	// Create temp directory (isolated, auto-cleaned)
-	tempDir := t.TempDir()
-	configPath := filepath.Join(tempDir, "test-config.yaml")
+	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
+	writeFile(t, configPath, routeConfig("initial.localhost"))
+	w := startWatcher(t, configPath, false)
 
-	// Write initial config
-	initialConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(initialConfig), 0644); err != nil {
-		t.Fatalf("Failed to write initial config: %v", err)
-	}
-
-	// Load initial config
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
-
-	// Create watcher
-	watcher, err := NewConfigWatcher(configPath, cfg, false)
-	if err != nil {
-		t.Fatalf("Failed to create watcher: %v", err)
-	}
-
-	watcher.Start()
-	defer watcher.Stop()
-
-	// Give watcher time to start
-	time.Sleep(100 * time.Millisecond)
-
-	// Modify config file (direct write)
-	updatedConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      updated.localhost:
-        context: test
-        namespace: default
-        service: updated
-        port: 8080
-`
-	if err := os.WriteFile(configPath, []byte(updatedConfig), 0644); err != nil {
-		t.Fatalf("Failed to write updated config: %v", err)
-	}
-
-	// Wait for reload signal
-	select {
-	case <-watcher.ReloadChan:
-		// Success - reload was triggered
-	case <-time.After(2 * time.Second):
-		t.Error("Expected reload signal not received")
-	}
-
-	// Verify watcher has updated config
-	currentCfg := watcher.GetConfig()
-	_, hasUpdatedRoute := currentCfg.HTTP.K8s.Routes["updated.localhost"]
-	_, hasOldRoute := currentCfg.HTTP.K8s.Routes["test.localhost"]
-
-	if !hasUpdatedRoute {
-		t.Error("Expected watcher config to have 'updated.localhost' route after reload")
-	}
-
-	if hasOldRoute {
-		t.Error("Expected old 'test.localhost' route to be removed after reload")
-	}
+	writeFile(t, configPath, routeConfig("updated.localhost"))
+	expectReload(t, w, "updated.localhost")
 }
 
-// TestConfigWatcher_DetectsAtomicRename verifies watcher detects atomic save (rename) operations
-func TestConfigWatcher_DetectsAtomicRename(t *testing.T) {
-	t.Parallel()
-	tempDir := t.TempDir()
-	configPath := filepath.Join(tempDir, "test-config.yaml")
-
-	// Write initial config
-	initialConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      initial.localhost:
-        context: test
-        namespace: default
-        service: initial
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(initialConfig), 0644); err != nil {
-		t.Fatalf("Failed to write initial config: %v", err)
-	}
-
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
-
-	watcher, err := NewConfigWatcher(configPath, cfg, false)
-	if err != nil {
-		t.Fatalf("Failed to create watcher: %v", err)
-	}
-
-	watcher.Start()
-	defer watcher.Stop()
-
-	time.Sleep(100 * time.Millisecond)
-
-	// Simulate atomic save (like vim/nano do): write to temp file, then rename
-	tempFile := filepath.Join(tempDir, "test-config.yaml.tmp")
-	atomicConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      atomic.localhost:
-        context: test
-        namespace: default
-        service: atomic
-        port: 9090
-`
-	if err := os.WriteFile(tempFile, []byte(atomicConfig), 0644); err != nil {
-		t.Fatalf("Failed to write temp config: %v", err)
-	}
-
-	// Atomic rename (this is what editors do)
-	if err := os.Rename(tempFile, configPath); err != nil {
-		t.Fatalf("Failed to rename config: %v", err)
-	}
-
-	// Wait for reload signal
-	select {
-	case <-watcher.ReloadChan:
-		// Success - reload was triggered
-	case <-time.After(2 * time.Second):
-		t.Error("Expected reload signal not received after atomic rename")
-	}
-
-	// Verify updated route
-	currentCfg := watcher.GetConfig()
-	_, hasAtomicRoute := currentCfg.HTTP.K8s.Routes["atomic.localhost"]
-	_, hasInitialRoute := currentCfg.HTTP.K8s.Routes["initial.localhost"]
-
-	if !hasAtomicRoute {
-		t.Error("Expected watcher config to have 'atomic.localhost' route after atomic rename")
-	}
-
-	if hasInitialRoute {
-		t.Error("Expected 'initial.localhost' route to be replaced after atomic rename")
-	}
-}
-
-// TestConfigWatcher_InvalidConfigKeepsCurrent verifies invalid configs don't break things
 func TestConfigWatcher_InvalidConfigKeepsCurrent(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	configPath := filepath.Join(tempDir, "test-config.yaml")
+	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
+	writeFile(t, configPath, routeConfig("valid.localhost"))
+	w := startWatcher(t, configPath, false)
+	current := w.GetConfig()
 
-	// Write valid initial config
-	initialConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      valid.localhost:
-        context: test
-        namespace: default
-        service: valid
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(initialConfig), 0644); err != nil {
-		t.Fatalf("Failed to write initial config: %v", err)
-	}
-
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
-
-	watcher, err := NewConfigWatcher(configPath, cfg, false)
-	if err != nil {
-		t.Fatalf("Failed to create watcher: %v", err)
-	}
-
-	watcher.Start()
-	defer watcher.Stop()
-
-	time.Sleep(100 * time.Millisecond)
-
-	// Write invalid config (missing required fields)
-	invalidConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      broken.localhost:
-        # Missing context, namespace, service
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(invalidConfig), 0644); err != nil {
-		t.Fatalf("Failed to write invalid config: %v", err)
-	}
-
-	// Wait for processing - should NOT receive reload signal (invalid config rejected)
-	select {
-	case <-watcher.ReloadChan:
-		t.Error("Should NOT receive reload signal for invalid config")
-	case <-time.After(1 * time.Second):
-		// Expected - no reload signal for invalid config
-	}
-
-	// Original config should be preserved
-	currentCfg := watcher.GetConfig()
-	_, hasValidRoute := currentCfg.HTTP.K8s.Routes["valid.localhost"]
-	_, hasBrokenRoute := currentCfg.HTTP.K8s.Routes["broken.localhost"]
-
-	if !hasValidRoute {
-		t.Error("Expected original 'valid.localhost' route to be preserved after invalid config")
-	}
-
-	if hasBrokenRoute {
-		t.Error("Expected 'broken.localhost' route NOT to be present (invalid config should be rejected)")
+	writeFile(t, configPath, strings.Replace(routeConfig("broken.localhost"), "context: test", "", 1))
+	expectNoReload(t, w)
+	if w.GetConfig() != current {
+		t.Error("Expected current config to be kept")
 	}
 }
 
-// TestConfigWatcher_StopGracefully verifies watcher stops cleanly
 func TestConfigWatcher_StopGracefully(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	configPath := filepath.Join(tempDir, "test-config.yaml")
-
-	initialConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(initialConfig), 0644); err != nil {
-		t.Fatalf("Failed to write initial config: %v", err)
-	}
-
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
-
-	watcher, err := NewConfigWatcher(configPath, cfg, false)
-	if err != nil {
-		t.Fatalf("Failed to create watcher: %v", err)
-	}
-
-	watcher.Start()
+	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
+	writeFile(t, configPath, routeConfig("initial.localhost"))
+	w := newWatcher(t, configPath, false)
+	w.Start()
 	time.Sleep(100 * time.Millisecond)
 
-	// Stop should complete without hanging
 	done := make(chan struct{})
 	go func() {
-		watcher.Stop()
+		w.Stop()
 		close(done)
 	}()
-
 	select {
 	case <-done:
-		// Success - stopped cleanly
 	case <-time.After(2 * time.Second):
 		t.Error("Watcher.Stop() timed out - possible deadlock")
 	}
 }
 
-// TestConfigWatcher_PreservesCliVerbose verifies that CLI --verbose flag is preserved across reloads
+// The CLI --verbose flag stays on across reloads of a file that does not set verbose
 func TestConfigWatcher_PreservesCliVerbose(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	configPath := filepath.Join(tempDir, "test-config.yaml")
+	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
+	writeFile(t, configPath, routeConfig("initial.localhost"))
+	w := startWatcher(t, configPath, true)
 
-	// Write config WITHOUT verbose flag (defaults to false)
-	initialConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(initialConfig), 0644); err != nil {
-		t.Fatalf("Failed to write initial config: %v", err)
-	}
-
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
-
-	// Simulate CLI --verbose flag
-	cfg.Verbose = true
-
-	// Create watcher with cliVerbose=true (simulating --verbose flag was passed)
-	watcher, err := NewConfigWatcher(configPath, cfg, true)
-	if err != nil {
-		t.Fatalf("Failed to create watcher: %v", err)
-	}
-
-	watcher.Start()
-	defer watcher.Stop()
-
-	time.Sleep(100 * time.Millisecond)
-
-	// Modify config (still without verbose flag)
-	updatedConfig := `apiVersion: autotunnel/v1
-http:
-  listen: ":8989"
-  idle_timeout: 60m
-  k8s:
-    routes:
-      updated.localhost:
-        context: test
-        namespace: default
-        service: updated
-        port: 8080
-`
-	if err := os.WriteFile(configPath, []byte(updatedConfig), 0644); err != nil {
-		t.Fatalf("Failed to write updated config: %v", err)
-	}
-
-	// Wait for reload signal
-	select {
-	case <-watcher.ReloadChan:
-		// Success - reload was triggered
-	case <-time.After(2 * time.Second):
-		t.Error("Expected reload signal not received")
-	}
-
-	// Verify that Verbose is still true (preserved from CLI flag)
-	currentCfg := watcher.GetConfig()
-	if !currentCfg.Verbose {
+	writeFile(t, configPath, routeConfig("updated.localhost"))
+	expectReload(t, w, "updated.localhost")
+	if !w.GetConfig().Verbose {
 		t.Error("Expected Verbose to be true after reload (CLI flag should be preserved)")
-	}
-
-	// Also verify the config was actually reloaded
-	_, hasUpdatedRoute := currentCfg.HTTP.K8s.Routes["updated.localhost"]
-	if !hasUpdatedRoute {
-		t.Error("Expected config to be reloaded with new route")
 	}
 }
 
@@ -427,7 +117,8 @@ func retarget(t *testing.T, link, target string) {
 	}
 }
 
-func startWatcher(t *testing.T, configPath string, cliVerbose bool) *ConfigWatcher {
+// newWatcher returns a watcher that is not started yet. It has to be, and stopped, to free its files.
+func newWatcher(t *testing.T, configPath string, cliVerbose bool) *ConfigWatcher {
 	t.Helper()
 	cfg, err := config.LoadConfig(configPath)
 	if err != nil {
@@ -440,13 +131,19 @@ func startWatcher(t *testing.T, configPath string, cliVerbose bool) *ConfigWatch
 	if err != nil {
 		t.Fatalf("Failed to create watcher: %v", err)
 	}
+	return w
+}
+
+func startWatcher(t *testing.T, configPath string, cliVerbose bool) *ConfigWatcher {
+	t.Helper()
+	w := newWatcher(t, configPath, cliVerbose)
 	w.Start()
 	t.Cleanup(w.Stop)
 	time.Sleep(100 * time.Millisecond)
 	return w
 }
 
-// expectReload waits for a reload signal and checks the new config has the route for host.
+// expectReload waits for a reload signal and checks the route for host is the only one in the new config.
 func expectReload(t *testing.T, w *ConfigWatcher, host string) {
 	t.Helper()
 	select {
@@ -454,8 +151,9 @@ func expectReload(t *testing.T, w *ConfigWatcher, host string) {
 	case <-time.After(4 * time.Second):
 		t.Fatalf("Expected reload signal for %s", host)
 	}
-	if _, ok := w.GetConfig().HTTP.K8s.Routes[host]; !ok {
-		t.Fatalf("Expected config to have route %s, got %v", host, w.GetConfig().HTTP.K8s.Routes)
+	routes := w.GetConfig().HTTP.K8s.Routes
+	if _, ok := routes[host]; !ok || len(routes) != 1 {
+		t.Fatalf("Expected config to have only route %s, got %v", host, routes)
 	}
 }
 
@@ -986,6 +684,57 @@ func TestConfigWatcher_DirectoryRecreated(t *testing.T) {
 
 	writeFile(t, configPath, routeConfig("edited.localhost"))
 	expectReload(t, w, "edited.localhost")
+}
+
+// removingNotifier removes a directory right before the first time it is told what to watch, and
+// remembers the directories of the last time.
+type removingNotifier struct {
+	notifier
+	remove string
+	dirs   []string
+}
+
+func (n *removingNotifier) set(dirs []string, file string) error {
+	if n.remove != "" {
+		if err := os.RemoveAll(n.remove); err != nil {
+			return err
+		}
+		n.remove = ""
+	}
+	n.dirs = dirs
+	return n.notifier.set(dirs, file)
+}
+
+// The directory can go away between looking for the config and setting the watches. Its parent must
+// be watched then too, or nothing is left that could report it coming back.
+func TestConfigWatcher_DirectoryRemovedWhileSettingWatches(t *testing.T) {
+	t.Parallel()
+	parent, err := filepath.EvalSymlinks(t.TempDir()) // /var is a symlink on macOS
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(parent, "dotfiles")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, "cfg.yaml")
+	writeFile(t, configPath, routeConfig("initial.localhost"))
+	w := newWatcher(t, configPath, false)
+	n := &removingNotifier{notifier: w.notifier, remove: dir}
+	w.notifier = n
+
+	w.watchChain()
+	if !slices.Contains(n.dirs, parent) {
+		t.Errorf("watched %v, want %s in it", n.dirs, parent)
+	}
+
+	w.Start()
+	t.Cleanup(w.Stop)
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, configPath, routeConfig("recreated.localhost"))
+	expectReload(t, w, "recreated.localhost")
 }
 
 // A directory on the way to the config that can't be watched (execute-only here, or kept by

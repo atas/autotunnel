@@ -79,10 +79,23 @@ func NewConfigWatcher(configPath string, initialConfig *config.Config, cliVerbos
 	// too, and the directory of every symlink on the way to it
 	// A directory that can't be watched (no read permission, or macOS privacy protection) is
 	// logged and skipped, and the others are still watched
-	chain := resolveChain(cw.watchPath)
-	cw.logWatchError(n.set(chain.dirs, chain.file))
-	cw.lastSnapshot = chain.snapshot()
+	cw.lastSnapshot = cw.watchChain().snapshot()
 	return cw, nil
+}
+
+// watchChain watches the way from the config path to its file, and returns it.
+func (cw *ConfigWatcher) watchChain() chain {
+	c := resolveChain(cw.watchPath)
+	for {
+		cw.logWatchError(cw.notifier.set(c.dirs, c.file))
+		// A directory that was removed since c was resolved is skipped without an error, and its
+		// parent is not in c, so nothing would report it coming back. Resolving again finds that.
+		now := resolveChain(cw.watchPath)
+		if reflect.DeepEqual(now, c) {
+			return c
+		}
+		c = now
+	}
 }
 
 // logWatchError logs err from setting up the watches, unless it is the one logged last time.
@@ -106,8 +119,8 @@ func (cw *ConfigWatcher) Start() {
 
 func (cw *ConfigWatcher) Stop() {
 	close(cw.stopChan)
+	<-cw.doneChan // watchLoop may be setting watches, which must not happen on a closed notifier
 	cw.notifier.close()
-	<-cw.doneChan
 }
 
 func (cw *ConfigWatcher) watchLoop() {
@@ -143,9 +156,7 @@ func (cw *ConfigWatcher) watchLoop() {
 
 		case <-cw.notifier.events():
 			// Follow a replaced file or a moved symlink at once, so the next edit is seen too
-			chain := resolveChain(cw.watchPath)
-			cw.logWatchError(cw.notifier.set(chain.dirs, chain.file))
-			if snapshot := chain.snapshot(); snapshot != seen {
+			if snapshot := cw.watchChain().snapshot(); snapshot != seen {
 				seen = snapshot
 				scheduleReload()
 			}
