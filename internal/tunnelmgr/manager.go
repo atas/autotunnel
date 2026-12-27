@@ -68,8 +68,6 @@ func (m *Manager) Shutdown() {
 	m.tunnels.stopAll(func(hostname string) { log.Printf("Stopping tunnel for %s", hostname) })
 	m.tcpTunnels.stopAll(func(port int) { log.Printf("Stopping TCP tunnel for port %d", port) })
 
-	m.clientFactory.Clear()
-
 	m.wg.Wait()
 	log.Println("Tunnel manager stopped")
 }

@@ -422,7 +422,6 @@ sequenceDiagram
 
     caller->>mgr: Shutdown()
     mgr->>mgr: Stop all tunnels, refuse new ones
-    mgr->>cf: Clear()
 ```
 
 | File | Purpose |
