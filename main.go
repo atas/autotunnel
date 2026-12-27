@@ -176,18 +176,11 @@ func initializeApp(cfg *config.Config) *appComponents {
 	}
 
 	manager := tunnelmgr.NewManager(cfg)
-	httpServer := httpserver.NewServer(cfg, manager)
-
-	var tcpServer *tcpserver.Server
-	if len(cfg.TCP.K8s.Routes) > 0 || len(cfg.TCP.K8s.Jump) > 0 {
-		tcpServer = tcpserver.NewServer(cfg, manager)
-	}
-
 	return &appComponents{
 		cfg:        cfg,
 		manager:    manager,
-		httpServer: httpServer,
-		tcpServer:  tcpServer,
+		httpServer: httpserver.NewServer(cfg, manager),
+		tcpServer:  tcpserver.NewServer(cfg, manager),
 	}
 }
 
@@ -195,10 +188,8 @@ func initializeApp(cfg *config.Config) *appComponents {
 // that a busy port is reported here, and a reload that is already waiting shuts down listeners
 // that exist. HTTP is not bound if TCP failed, as it would only be shut down again.
 func (app *appComponents) listen() error {
-	if app.tcpServer != nil {
-		if err := app.tcpServer.Start(); err != nil {
-			return fmt.Errorf("TCP server: %w", err)
-		}
+	if err := app.tcpServer.Start(); err != nil {
+		return fmt.Errorf("TCP server: %w", err)
 	}
 	return app.httpServer.Listen()
 }
@@ -206,11 +197,7 @@ func (app *appComponents) listen() error {
 func shutdownApp(app *appComponents) {
 	// HTTP first - stop accepting connections before tearing down tunnels
 	app.httpServer.Shutdown()
-
-	if app.tcpServer != nil {
-		app.tcpServer.Shutdown()
-	}
-
+	app.tcpServer.Shutdown()
 	app.manager.Shutdown()
 }
 

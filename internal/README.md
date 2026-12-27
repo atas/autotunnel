@@ -31,18 +31,14 @@ sequenceDiagram
         main->>http: NewServer(cfg, manager)
         http-->>main: *Server
 
-        alt TCP routes configured
-            main->>tcp: NewServer(cfg, manager)
-            tcp-->>main: *Server
-        end
+        main->>tcp: NewServer(cfg, manager)
+        tcp-->>main: *Server
 
         main->>mgr: Start()
         Note over mgr: Starts idle cleanup loop
 
-        alt TCP server exists
-            main->>tcp: Start()
-            Note over tcp: Starts port listeners
-        end
+        main->>tcp: Start()
+        Note over tcp: Starts port listeners, if any
 
         main->>http: Listen()
         Note over http: Binds :8989, unless TCP failed
