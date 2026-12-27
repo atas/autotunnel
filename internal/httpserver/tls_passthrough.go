@@ -3,10 +3,12 @@ package httpserver
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/atas/autotunnel/internal/netutil"
@@ -46,11 +48,22 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 		log.Printf("[tls] [%s] New connection", sni)
 	}
 
+	if s.passTLSThrough(conn.Conn, hello, sni, false) {
+		log.Printf("[tls] [%s] Retrying", sni)
+		s.passTLSThrough(conn.Conn, hello, sni, true)
+	}
+}
+
+// passTLSThrough connects the client to the backend and copies until both sides end. A tunnel
+// only learns that its pod is gone from the first connection after that, which it drops. So
+// unless this is the last try, it returns true if hello can be sent again on a new tunnel: the
+// client has received nothing and sent nothing else.
+func (s *Server) passTLSThrough(conn net.Conn, hello []byte, sni string, lastTry bool) (retry bool) {
 	tunnel, err := tunnelmgr.RunningTunnel(s.ctx, func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(sni) })
 	if err != nil {
 		log.Printf("[tls] [%s] No tunnel: %v", sni, err)
-		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("No tunnel for host '%s': %v", sni, err))
-		return
+		s.sendTLSErrorPage(conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("No tunnel for host '%s': %v", sni, err))
+		return false
 	}
 	defer tunnel.Release()
 
@@ -58,21 +71,61 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 	backendConn, err := net.DialTimeout("tcp", backendAddr, TLSBackendDialTimeout)
 	if err != nil {
 		log.Printf("[tls] [%s] Failed to connect to backend: %v", sni, err)
-		// Port-forward is likely dead -- mark tunnel failed so next connection recreates it
+		// Port-forward is likely dead -- mark tunnel failed so the next try recreates it
 		tunnel.MarkFailed(fmt.Errorf("backend dial failed: %w", err))
-		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to connect to backend: %v", err))
-		return
+		if lastTry {
+			s.sendTLSErrorPage(conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to connect to backend: %v", err))
+		}
+		return !lastTry
 	}
 	defer backendConn.Close()
 
 	// replay the ClientHello we already read - backend hasn't seen it yet
 	if _, err := backendConn.Write(hello); err != nil {
 		log.Printf("[tls] [%s] Failed to forward ClientHello: %v", sni, err)
-		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to forward ClientHello: %v", err))
-		return
+		if lastTry {
+			s.sendTLSErrorPage(conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to forward ClientHello: %v", err))
+		}
+		return !lastTry
 	}
 
-	netutil.BidirectionalCopy(backendConn, conn.Conn)
+	// As netutil.BidirectionalCopy, with the decision to retry in between
+	client := &readRecorder{Reader: conn}
+	uploaded := make(chan struct{})
+	go func() {
+		defer close(uploaded)
+		_, _ = io.Copy(backendConn, client)
+		netutil.CloseWrite(backendConn)
+	}()
+
+	answered, _ := io.Copy(conn, backendConn)
+	if !lastTry && answered == 0 && !client.gotData.Load() && !tunnel.IsRunning() {
+		// Take the client back from the upload, which may still get data until it has ended
+		_ = conn.SetReadDeadline(time.Now())
+		<-uploaded
+		_ = conn.SetReadDeadline(time.Time{})
+		if !client.gotData.Load() {
+			return true
+		}
+	}
+	netutil.CloseWrite(conn)
+	<-uploaded
+	return false
+}
+
+// readRecorder records whether any data was read. The count from io.Copy is of bytes written,
+// so it misses data that was read and then lost in a failed write.
+type readRecorder struct {
+	io.Reader
+	gotData atomic.Bool
+}
+
+func (r *readRecorder) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.gotData.Store(true)
+	}
+	return n, err
 }
 
 // readClientHello reads until it has the whole ClientHello, which can arrive in

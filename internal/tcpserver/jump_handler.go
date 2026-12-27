@@ -13,6 +13,7 @@ import (
 
 	"github.com/atas/autotunnel/internal/config"
 	"github.com/atas/autotunnel/internal/k8sutil"
+	"github.com/atas/autotunnel/internal/netutil"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -203,9 +204,7 @@ func (c *connReadWriter) Write(p []byte) (int, error) {
 func (c *connReadWriter) ReadFrom(r io.Reader) (int64, error) {
 	n, err := io.Copy(struct{ io.Writer }{c}, r)
 	if err == nil {
-		if tc, ok := c.conn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
+		netutil.CloseWrite(c.conn)
 		c.startGrace()
 	}
 	return n, err

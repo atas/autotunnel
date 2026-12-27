@@ -1,13 +1,20 @@
 package httpserver
 
 import (
+	"bufio"
+	"bytes"
+	"crypto/tls"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
+	"github.com/atas/autotunnel/internal/testutil"
+	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
 
 func TestExtractSNI_EmptyData(t *testing.T) {
@@ -59,21 +66,6 @@ func TestExtractSNI_NotClientHello(t *testing.T) {
 	}
 }
 
-func TestExtractSNI_ValidClientHelloWithSNI(t *testing.T) {
-	// Generate a valid ClientHello with SNI
-	testSNI := "test.example.com"
-	clientHello := generateClientHello(testSNI)
-
-	sni, err := extractSNI(clientHello)
-	if err != nil {
-		t.Fatalf("extractSNI failed: %v", err)
-	}
-
-	if sni != testSNI {
-		t.Errorf("Expected SNI %q, got %q", testSNI, sni)
-	}
-}
-
 func TestExtractSNI_MultipleHosts(t *testing.T) {
 	testHosts := []string{
 		"localhost",
@@ -119,113 +111,6 @@ func TestExtractSNI_InvalidName(t *testing.T) {
 	}
 }
 
-func TestHandleTLSConnection_Success(t *testing.T) {
-	// Create a TLS backend using net.Pipe for simplicity
-	// We just need to verify the TLS passthrough extracts SNI and routes correctly
-	mockTun := &mockTunnel{
-		running:   true,
-		localPort: 12345, // Dummy port - we won't actually connect
-	}
-	mockMgr := newMockManager(mockTun)
-
-	cfg := &config.Config{
-		Verbose: false,
-		HTTP: config.HTTPConfig{
-			ListenAddr: ":8989",
-		},
-	}
-
-	server := NewServer(cfg, mockMgr)
-
-	// Create a connection pair
-	client, serverConn := net.Pipe()
-	defer client.Close()
-	defer serverConn.Close()
-
-	// Create a ClientHello for our test SNI
-	testSNI := "test.localhost"
-	clientHello := generateClientHello(testSNI)
-
-	// Send ClientHello in a goroutine
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-
-		// Write ClientHello
-		_, err := client.Write(clientHello)
-		if err != nil {
-			return
-		}
-
-		// Close after a short delay to allow handling
-		time.Sleep(100 * time.Millisecond)
-		client.Close()
-	}()
-
-	// Handle the connection
-	pc := newPeekConn(serverConn)
-	handlerDone := make(chan struct{})
-	go func() {
-		defer close(handlerDone)
-		server.handleTLSConnection(pc)
-	}()
-
-	// Wait for both client and handler to complete
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Test timed out waiting for client")
-	}
-
-	select {
-	case <-handlerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Test timed out waiting for handler")
-	}
-
-	// Verify manager was called with correct hostname
-	calls := mockMgr.getCalls()
-	if len(calls) != 1 || calls[0] != testSNI {
-		t.Errorf("Expected GetOrCreateTunnel called with %q, got %v", testSNI, calls)
-	}
-}
-
-func TestHandleTLSConnection_UnknownSNI(t *testing.T) {
-	mockMgr := &mockManager{
-		err: errors.New("no route configured"),
-	}
-
-	cfg := &config.Config{
-		Verbose: false,
-		HTTP: config.HTTPConfig{
-			ListenAddr: ":8989",
-		},
-	}
-
-	server := NewServer(cfg, mockMgr)
-
-	client, serverConn := net.Pipe()
-	defer serverConn.Close()
-
-	testSNI := "unknown.localhost"
-	clientHello := generateClientHello(testSNI)
-
-	// Write ClientHello and immediately close
-	go func() {
-		_, _ = client.Write(clientHello)
-		time.Sleep(50 * time.Millisecond)
-		client.Close()
-	}()
-
-	pc := newPeekConn(serverConn)
-	server.handleTLSConnection(pc)
-
-	// Should have tried to look up the unknown host
-	if len(mockMgr.getCalls()) != 1 || mockMgr.getCalls()[0] != testSNI {
-		t.Errorf("Expected lookup for %q, got %v", testSNI, mockMgr.getCalls())
-	}
-}
-
 func TestHandleTLSConnection_TunnelStartError(t *testing.T) {
 	mockTun := &mockTunnel{
 		running:  false,
@@ -259,5 +144,126 @@ func TestHandleTLSConnection_TunnelStartError(t *testing.T) {
 
 	if !mockTun.startCalled {
 		t.Error("Expected Start() to be called for non-running tunnel")
+	}
+}
+
+// unansweringBackend reads size bytes of each connection and closes it without an answer. It
+// reports when it has the first byte.
+func unansweringBackend(t *testing.T, size int) (port int, started <-chan struct{}) {
+	t.Helper()
+	port, l := testutil.HoldPort(t)
+	ch := make(chan struct{}, 2)
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.CopyN(io.Discard, conn, 1)
+			ch <- struct{}{}
+			_, _ = io.CopyN(io.Discard, conn, int64(size-1))
+			_ = conn.Close()
+		}
+	}()
+	return port, ch
+}
+
+// lostTunnel starts, and has failed by the time its connection ends. A port-forward only learns
+// that its pod is gone when the next connection opens a stream, and then drops that connection.
+type lostTunnel struct{ testutil.CountingTunnel }
+
+func (*lostTunnel) IsRunning() bool { return false }
+
+func TestHandleTLSConnection_RetriesOnReplacement(t *testing.T) {
+	hello := generateClientHello("test.localhost")
+	lostPort, _ := unansweringBackend(t, len(hello))
+	refusedPort, l := testutil.HoldPort(t)
+	_ = l.Close()
+
+	for name, first := range map[string]tunnelmgr.TunnelHandle{
+		"tunnel lost without an answer": &lostTunnel{testutil.CountingTunnel{Port: lostPort}},
+		"dial refused":                  &testutil.CountingTunnel{Port: refusedPort},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mgr := newMockManager(first, &testutil.CountingTunnel{Port: echoBackend(t)})
+			client := dialThroughServer(t, NewServer(testHTTPConfig(), mgr))
+			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+
+			// The second write shows that the client can still send after the retry
+			for _, data := range [][]byte{hello, []byte("more")} {
+				if _, err := client.Write(data); err != nil {
+					t.Fatal(err)
+				}
+				got := make([]byte, len(data))
+				if _, err := io.ReadFull(client, got); err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("read %q, %v, want %q from the replacement", got, err, data)
+				}
+			}
+			if calls := mgr.getCalls(); len(calls) != 2 {
+				t.Errorf("GetOrCreateTunnel calls = %v, want 2", calls)
+			}
+			if got := first.ActiveConns(); got != 0 {
+				t.Errorf("first tunnel still counted: %d", got)
+			}
+		})
+	}
+}
+
+// Only the last try answers the client, or the retry would have nobody to serve.
+func TestHandleTLSConnection_ErrorPageAfterFailedRetry(t *testing.T) {
+	refusedPort, l := testutil.HoldPort(t)
+	_ = l.Close()
+	mgr := newMockManager(&testutil.CountingTunnel{Port: refusedPort})
+	client := dialThroughServer(t, NewServer(testHTTPConfig(), mgr))
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+
+	tlsClient := tls.Client(client, &tls.Config{ServerName: "test.localhost", InsecureSkipVerify: true})
+	resp, err := http.ReadResponse(bufio.NewReader(tlsClient), nil) // does the handshake first
+	if err != nil {
+		t.Fatalf("no error page: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "Failed to connect to backend") {
+		t.Errorf("error page = %d %q, want 502 with the dial error", resp.StatusCode, body)
+	}
+	if calls := mgr.getCalls(); len(calls) != 2 {
+		t.Errorf("GetOrCreateTunnel calls = %v, want 2", calls)
+	}
+}
+
+func TestHandleTLSConnection_DoesNotRetry(t *testing.T) {
+	hello := generateClientHello("test.localhost")
+
+	for name, tt := range map[string]struct {
+		running bool
+		more    string // sent after the hello, so replaying the hello alone would lose it
+	}{
+		"tunnel still running":          {running: true},
+		"client sent more than a hello": {more: "more"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			port, started := unansweringBackend(t, len(hello)+len(tt.more))
+			var tun tunnelmgr.TunnelHandle = &lostTunnel{testutil.CountingTunnel{Port: port}}
+			if tt.running {
+				tun = &testutil.CountingTunnel{Port: port}
+			}
+			mgr := newMockManager(tun)
+			client := dialThroughServer(t, NewServer(testHTTPConfig(), mgr))
+
+			if _, err := client.Write(hello); err != nil {
+				t.Fatal(err)
+			}
+			<-started // the hello has been read, so the rest comes separately
+			if _, err := client.Write([]byte(tt.more)); err != nil {
+				t.Fatal(err)
+			}
+			expectClosed(t, client)
+			if calls := mgr.getCalls(); len(calls) != 1 {
+				t.Errorf("GetOrCreateTunnel calls = %v, want 1", calls)
+			}
+		})
 	}
 }

@@ -154,6 +154,8 @@ flowchart LR
 5. It reverse-proxies the request through the tunnel
 6. After an idle timeout with no open connections, it closes the tunnel
 
+The first TCP connection on a `tcp` route after its pod restarts can be dropped; reconnecting gets a new tunnel.
+
 All connections on a route share one port-forward, so a client that pauses or slowly reads a large transfer holds up the others. Once a new connection has waited about 30s, the tunnel is replaced, which cuts every connection open on it. For bulk or streaming transfers, add a second route (another hostname or local port) to the same service, which gets its own port-forward. Jump routes are not affected.
 
 ## Configuration

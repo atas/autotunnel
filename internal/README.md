@@ -220,6 +220,9 @@ sequenceDiagram
             err->>err: TLS handshake with a self-signed cert + plain text error
         else Success
             tls->>tls: Bidirectional TCP copy
+            opt Dial or ClientHello write failed, or the tunnel was lost before either side sent more
+                tls->>tls: Send the ClientHello again on a new tunnel, once
+            end
         end
     else HTTP
         srv->>mux: Route to httpListener
@@ -531,7 +534,7 @@ Shared network utilities for connection handling.
 
 | File | Purpose |
 |------|---------|
-| `copy.go` | `BidirectionalCopy()` - copies data between two connections with proper TCP half-close handling |
+| `copy.go` | `BidirectionalCopy()` - copies data between two connections with proper TCP half-close handling, `CloseWrite()` |
 | `accept.go` | `WaitAcceptRetry()` - backs off when a listener's `Accept()` keeps failing |
 
 ---
