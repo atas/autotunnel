@@ -186,8 +186,8 @@ func TestHandleConnection_LargeClientHelloGetsErrorPageForHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.StatusCode != http.StatusNotFound || !strings.Contains(string(body), "big.localhost") {
-		t.Errorf("error page = %d %q, want a 404 that names big.localhost", resp.StatusCode, body)
+	if want := "No tunnel for host 'big.localhost': no route configured"; resp.StatusCode != http.StatusBadGateway || string(body) != want {
+		t.Errorf("error page = %d %q, want 502 %q", resp.StatusCode, body, want)
 	}
 }
 

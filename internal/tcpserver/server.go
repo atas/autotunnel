@@ -107,22 +107,14 @@ func (s *Server) acceptLoop(port int, listener net.Listener, handle func(int, ne
 func (s *Server) handleConnection(localPort int, conn net.Conn) {
 	defer conn.Close()
 
-	// Get or create tunnel for this port
-	getTunnel := func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTCPTunnel(localPort) }
-	tunnel, err := getTunnel()
-	if err != nil {
-		log.Printf("[tcp:%d] Failed to get tunnel: %v", localPort, err)
-		return
-	}
-	defer func() { tunnel.Release() }() // the tunnel in use when it returns
-
-	// Ensure tunnel is started
 	startCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
-	if tunnel, err = tunnelmgr.StartTunnel(startCtx, tunnel, getTunnel); err != nil {
-		log.Printf("[tcp:%d] Failed to start tunnel: %v", localPort, err)
+	tunnel, err := tunnelmgr.RunningTunnel(startCtx, func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTCPTunnel(localPort) })
+	if err != nil {
+		log.Printf("[tcp:%d] No tunnel: %v", localPort, err)
 		return
 	}
+	defer tunnel.Release()
 
 	// Connect to tunnel's local port
 	backendAddr := fmt.Sprintf("127.0.0.1:%d", tunnel.LocalPort())

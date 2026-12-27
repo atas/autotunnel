@@ -102,20 +102,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	getTunnel := func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(host) }
-	tunnel, err := getTunnel()
+	tunnel, err := tunnelmgr.RunningTunnel(r.Context(), getTunnel)
 	if err != nil {
-		log.Printf("[http] [%s] Error: %v", host, err)
-		http.Error(w, fmt.Sprintf("No service configured for host: %s", host), http.StatusBadGateway)
+		log.Printf("[http] [%s] No tunnel: %v", host, err)
+		http.Error(w, fmt.Sprintf("No tunnel for host '%s': %v", host, err), http.StatusBadGateway)
 		return
 	}
-
-	defer func() { tunnel.Release() }() // the tunnel in use when it returns
-
-	if tunnel, err = tunnelmgr.StartTunnel(r.Context(), tunnel, getTunnel); err != nil {
-		log.Printf("[http] [%s] Failed to start tunnel: %v", host, err)
-		http.Error(w, fmt.Sprintf("Failed to start tunnel: %v", err), http.StatusBadGateway)
-		return
-	}
+	defer tunnel.Release()
 
 	proxyErr := s.proxyRequest(w, r, host, tunnel)
 	if proxyErr == nil {
@@ -150,23 +143,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[http] [%s] Retrying", host)
 
-	next, err := getTunnel()
+	next, err := tunnelmgr.RunningTunnel(r.Context(), getTunnel)
 	if err != nil {
-		log.Printf("[http] [%s] Retry error: %v", host, err)
-		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %v", host, proxyErr), http.StatusBadGateway)
+		log.Printf("[http] [%s] No tunnel for the retry: %v", host, err)
+		http.Error(w, fmt.Sprintf("No tunnel for host '%s': %v", host, err), http.StatusBadGateway)
 		return
 	}
+	defer next.Release()
 
-	tunnel.Release()
-	tunnel = next
-
-	if tunnel, err = tunnelmgr.StartTunnel(r.Context(), tunnel, getTunnel); err != nil {
-		log.Printf("[http] [%s] Retry failed to start tunnel: %v", host, err)
-		http.Error(w, fmt.Sprintf("Failed to start tunnel: %v", err), http.StatusBadGateway)
-		return
-	}
-
-	if retryErr := s.proxyRequest(w, r, host, tunnel); retryErr != nil {
+	if retryErr := s.proxyRequest(w, r, host, next); retryErr != nil {
 		// Retry also failed, send error to client
 		log.Printf("[http] [%s] Retry proxy error: %v", host, retryErr)
 		http.Error(w, fmt.Sprintf("Proxy error for host '%s': %v", host, retryErr), http.StatusBadGateway)

@@ -41,24 +41,23 @@ func (m *Manager) GetOrCreateTunnel(hostname string) (TunnelHandle, error) {
 	})
 }
 
-// StartTunnel starts tun unless it is running. If tun failed after the manager handed it out,
-// the manager has a replacement: again gets it, acquired like tun, and it is started instead of
-// tun, which is released. The returned tunnel is the one the caller now has to release, also
-// when there is an error.
-func StartTunnel(ctx context.Context, tun TunnelHandle, again func() (TunnelHandle, error)) (TunnelHandle, error) {
-	if tun.IsRunning() {
-		return tun, nil
+// RunningTunnel calls get, which returns an acquired tunnel, and starts that tunnel unless it is
+// running. If it failed after the manager handed it out, the manager has a replacement, so this
+// tries once more. The caller must Release the returned tunnel; on error there is none.
+func RunningTunnel(ctx context.Context, get func() (TunnelHandle, error)) (TunnelHandle, error) {
+	for retried := false; ; retried = true {
+		tun, err := get()
+		if err != nil {
+			return nil, err
+		}
+		if err = tun.Start(ctx); err == nil {
+			return tun, nil
+		}
+		tun.Release()
+		if retried || !errors.Is(err, ErrTunnelFailed) {
+			return nil, err
+		}
 	}
-	err := tun.Start(ctx)
-	if !errors.Is(err, ErrTunnelFailed) {
-		return tun, err
-	}
-	next, err := again()
-	if err != nil {
-		return tun, err
-	}
-	tun.Release()
-	return next, next.Start(ctx)
 }
 
 func (m *Manager) idleCleanupLoop() {

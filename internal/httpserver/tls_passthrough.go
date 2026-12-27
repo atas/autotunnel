@@ -47,22 +47,15 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 		log.Printf("[tls] [%s] New connection", sni)
 	}
 
-	getTunnel := func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(sni) }
-	tunnel, err := getTunnel()
-	if err != nil {
-		log.Printf("[tls] [%s] Error: %v", sni, err)
-		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusNotFound, fmt.Sprintf("No service configured for host: %s", sni))
-		return
-	}
-	defer func() { tunnel.Release() }() // the tunnel in use when it returns
-
 	startCtx, cancel := context.WithTimeout(s.ctx, TLSTunnelStartTimeout)
 	defer cancel()
-	if tunnel, err = tunnelmgr.StartTunnel(startCtx, tunnel, getTunnel); err != nil {
-		log.Printf("[tls] [%s] Failed to start tunnel: %v", sni, err)
-		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to start tunnel: %v", err))
+	tunnel, err := tunnelmgr.RunningTunnel(startCtx, func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(sni) })
+	if err != nil {
+		log.Printf("[tls] [%s] No tunnel: %v", sni, err)
+		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("No tunnel for host '%s': %v", sni, err))
 		return
 	}
+	defer tunnel.Release()
 
 	backendAddr := fmt.Sprintf("127.0.0.1:%d", tunnel.LocalPort())
 	backendConn, err := net.DialTimeout("tcp", backendAddr, TLSBackendDialTimeout)

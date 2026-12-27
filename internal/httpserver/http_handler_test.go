@@ -153,10 +153,10 @@ func TestServer_ServeHTTP_UnknownHost(t *testing.T) {
 		t.Errorf("Expected status 502, got %d", w.Code)
 	}
 
-	// Verify error message is in response
-	body := w.Body.String()
-	if body == "" {
-		t.Error("Expected error message in response body")
+	// The cause can also be a bad context or kubeconfig, so the page has to show it
+	want := "No tunnel for host 'unknown.localhost': no route configured for hostname: unknown.localhost\n"
+	if got := w.Body.String(); got != want {
+		t.Errorf("body = %q, want %q", got, want)
 	}
 }
 

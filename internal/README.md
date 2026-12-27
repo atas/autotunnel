@@ -79,7 +79,7 @@ sequenceDiagram
         srv->>srv: extractSNI() from ClientHello
         srv->>mgr: GetOrCreateTunnel(sni)
         mgr-->>srv: TunnelHandle
-        srv->>tun: Start() if not running, through StartTunnel()
+        srv->>tun: Start() if not running, through RunningTunnel()
         tun->>tun: discoverTargetPod()
         tun->>tun: createPortForwarder()
         Note over tun: SPDY port-forward to K8s
@@ -88,7 +88,7 @@ sequenceDiagram
         mux->>handler: Route to http.Server
         handler->>mgr: GetOrCreateTunnel(host)
         mgr-->>handler: TunnelHandle
-        handler->>tun: Start() if not running, through StartTunnel()
+        handler->>tun: Start() if not running, through RunningTunnel()
         handler->>handler: ReverseProxy to 127.0.0.1:localPort
     end
 ```
@@ -109,7 +109,7 @@ sequenceDiagram
     alt Route type (direct port-forward)
         tcp->>mgr: GetOrCreateTCPTunnel(port)
         mgr-->>tcp: TunnelHandle
-        tcp->>tun: Start() if not running, through StartTunnel()
+        tcp->>tun: Start() if not running, through RunningTunnel()
         tun->>k8s: SPDY port-forward
         tcp->>tcp: Bidirectional copy to backend
     else Jump type (jump-host)
@@ -428,7 +428,7 @@ sequenceDiagram
 | File | Purpose |
 |------|---------|
 | `manager.go` | `Manager` struct, `TunnelFactory` type, `NewManager()`, `Start()`, `Shutdown()`, owns `k8sutil.ClientFactory` |
-| `operations.go` | `GetOrCreateTunnel()`, `StartTunnel()`, `idleCleanupLoop()` |
+| `operations.go` | `GetOrCreateTunnel()`, `RunningTunnel()`, `idleCleanupLoop()` |
 | `tcp_operations.go` | `GetOrCreateTCPTunnel()` |
 | `tunnel_set.go` | `tunnelSet` - tunnels by key, with lookup, idle cleanup and stop, used for both HTTP and TCP |
 | `dynamic_route.go` | `ParseDynamicHostname()` - pattern-based route resolution |
@@ -595,7 +595,7 @@ When multiple goroutines call `Start()` concurrently:
 **Failed and Stopped are final:**
 
 `Start()` on such a tunnel returns `ErrFailed`, and the manager replaces the tunnel on the next `GetOrCreateTunnel()`.
-`StartTunnel()` does both: it starts a tunnel, or its replacement if it had already failed.
+`RunningTunnel()` does both: it gets a tunnel and starts it, and asks for the replacement once if it had already failed.
 
 **State Preservation:**
 
