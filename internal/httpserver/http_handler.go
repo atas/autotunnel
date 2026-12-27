@@ -4,12 +4,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/atas/autotunnel/internal/tunnelmgr"
@@ -227,7 +229,31 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, host strin
 		return nil
 	}
 
+	if r.Body != nil {
+		r = r.WithContext(r.Context()) // a copy, so the retry wraps the client's body afresh
+		r.Body = &attemptBody{body: r.Body}
+	}
 	proxy.ServeHTTP(w, r)
 
 	return proxyErr
+}
+
+// attemptBody lends the client's request body to one proxy attempt. The transport closes the
+// body even when it could not connect, and since Go 1.27 ReverseProxy passes that on, which
+// would leave nothing for the retry to send. net/http closes the real body after the handler.
+type attemptBody struct {
+	body   io.Reader
+	closed atomic.Bool
+}
+
+func (b *attemptBody) Read(p []byte) (int, error) {
+	if b.closed.Load() {
+		return 0, http.ErrBodyReadAfterClose
+	}
+	return b.body.Read(p)
+}
+
+func (b *attemptBody) Close() error {
+	b.closed.Store(true)
+	return nil
 }
