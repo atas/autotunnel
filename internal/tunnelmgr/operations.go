@@ -41,10 +41,18 @@ func (m *Manager) GetOrCreateTunnel(hostname string) (TunnelHandle, error) {
 	})
 }
 
+// startTimeout only guards against an API server that never answers. It leaves time for an exec
+// credential plugin that asks the user to log in. On a pod route that login is part of the
+// port-forward, so the shorter tunnel.PortForwardReadyTimeout applies.
+const startTimeout = 2 * time.Minute
+
 // RunningTunnel calls get, which returns an acquired tunnel, and starts that tunnel unless it is
 // running. If it failed after the manager handed it out, the manager has a replacement, so this
 // tries once more. The caller must Release the returned tunnel; on error there is none.
 func RunningTunnel(ctx context.Context, get func() (TunnelHandle, error)) (TunnelHandle, error) {
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+
 	for retried := false; ; retried = true {
 		tun, err := get()
 		if err != nil {

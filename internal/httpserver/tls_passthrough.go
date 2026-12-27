@@ -1,7 +1,6 @@
 package httpserver
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -47,9 +46,7 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 		log.Printf("[tls] [%s] New connection", sni)
 	}
 
-	startCtx, cancel := context.WithTimeout(s.ctx, TLSTunnelStartTimeout)
-	defer cancel()
-	tunnel, err := tunnelmgr.RunningTunnel(startCtx, func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(sni) })
+	tunnel, err := tunnelmgr.RunningTunnel(s.ctx, func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTunnel(sni) })
 	if err != nil {
 		log.Printf("[tls] [%s] No tunnel: %v", sni, err)
 		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("No tunnel for host '%s': %v", sni, err))

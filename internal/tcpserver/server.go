@@ -107,9 +107,7 @@ func (s *Server) acceptLoop(port int, listener net.Listener, handle func(int, ne
 func (s *Server) handleConnection(localPort int, conn net.Conn) {
 	defer conn.Close()
 
-	startCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-	defer cancel()
-	tunnel, err := tunnelmgr.RunningTunnel(startCtx, func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTCPTunnel(localPort) })
+	tunnel, err := tunnelmgr.RunningTunnel(s.ctx, func() (tunnelmgr.TunnelHandle, error) { return s.manager.GetOrCreateTCPTunnel(localPort) })
 	if err != nil {
 		log.Printf("[tcp:%d] No tunnel: %v", localPort, err)
 		return

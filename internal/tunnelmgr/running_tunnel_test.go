@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 )
 
 // startableTunnel counts connections and starts with a fixed result.
@@ -78,4 +79,26 @@ func TestRunningTunnel(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hangingTunnel starts for as long as its context lets it, as with an API server that never answers.
+type hangingTunnel struct{ startableTunnel }
+
+func (h *hangingTunnel) Start(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+
+func TestRunningTunnel_StartIsLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tun := &hangingTunnel{}
+		// Without the limit, the bubble deadlocks and the test fails
+		_, err := RunningTunnel(context.Background(), func() (TunnelHandle, error) {
+			tun.Acquire()
+			return tun, nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("err = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if tun.active != 0 {
+			t.Errorf("active = %d, want the tunnel released", tun.active)
+		}
+	})
 }
