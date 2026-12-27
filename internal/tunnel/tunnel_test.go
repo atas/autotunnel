@@ -39,7 +39,7 @@ func TestNewTunnel(t *testing.T) {
 		Scheme:    "https",
 	}
 
-	tunnel := NewTunnel("test.localhost", cfg, nil, nil, ":8989", true)
+	tunnel := NewTunnel("test.localhost", cfg, nil, nil, true)
 
 	if tunnel.hostname != "test.localhost" {
 		t.Errorf("hostname = %q, want %q", tunnel.hostname, "test.localhost")
@@ -52,9 +52,6 @@ func TestNewTunnel(t *testing.T) {
 	}
 	if tunnel.config.Port != 8080 {
 		t.Errorf("config.Port = %d, want %d", tunnel.config.Port, 8080)
-	}
-	if tunnel.listenAddr != ":8989" {
-		t.Errorf("listenAddr = %q, want %q", tunnel.listenAddr, ":8989")
 	}
 	if tunnel.verbose != true {
 		t.Errorf("verbose = %v, want %v", tunnel.verbose, true)
@@ -121,7 +118,7 @@ func TestTunnel_Stop_Running(t *testing.T) {
 }
 
 func TestTunnel_ConcurrentStateAccess(t *testing.T) {
-	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, ":8989", false)
+	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, false)
 
 	var wg sync.WaitGroup
 	const goroutines = 100
@@ -253,7 +250,7 @@ func TestTunnel_Stop_MultipleCallsSafe(t *testing.T) {
 }
 
 func TestTunnel_InitialStateIsIdle(t *testing.T) {
-	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, ":8989", false)
+	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, false)
 
 	if tunnel.State() != StateIdle {
 		t.Errorf("New tunnel state = %v, want %v", tunnel.State(), StateIdle)

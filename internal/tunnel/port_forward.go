@@ -188,8 +188,8 @@ func (t *Tunnel) handleReady(fw *portforward.PortForwarder, errChan chan error, 
 	t.state = StateRunning
 	t.mu.Unlock()
 
-	log.Printf("Tunnel started: %s://%s%s -> %s/%s:%d",
-		t.Scheme(), t.hostname, t.listenAddr, t.config.Namespace, t.config.TargetDisplay(), t.config.Port)
+	log.Printf("Tunnel started: %s -> %s/%s:%d",
+		t.hostname, t.config.Namespace, t.config.TargetDisplay(), t.config.Port)
 
 	// the port-forward can die anytime (pod restart, network issues, etc)
 	go t.monitorErrors(errChan, stopChan)

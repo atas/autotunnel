@@ -27,7 +27,6 @@ func (m *Manager) GetOrCreateTCPTunnel(localPort int) (TunnelHandle, error) {
 			routeConfig.ToK8sRouteConfig(),
 			clientset,
 			restConfig,
-			"", // No listen addr for tunnels - they pick a random port
 			m.config.Verbose,
 		), nil
 	})

@@ -15,13 +15,11 @@ import (
 
 // TunnelFactory is injectable for testing - swap in mocks instead of real tunnels
 type TunnelFactory func(hostname string, cfg config.K8sRouteConfig,
-	clientset kubernetes.Interface, restConfig *rest.Config,
-	listenAddr string, verbose bool) TunnelHandle
+	clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle
 
 func defaultTunnelFactory(hostname string, cfg config.K8sRouteConfig,
-	clientset kubernetes.Interface, restConfig *rest.Config,
-	listenAddr string, verbose bool) TunnelHandle {
-	return tunnel.NewTunnel(hostname, cfg, clientset, restConfig, listenAddr, verbose)
+	clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
+	return tunnel.NewTunnel(hostname, cfg, clientset, restConfig, verbose)
 }
 
 type Manager struct {

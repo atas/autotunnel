@@ -36,7 +36,7 @@ func (m *Manager) GetOrCreateTunnel(hostname string) (TunnelHandle, error) {
 			return nil, fmt.Errorf("failed to get k8s client for context %s: %w", routeConfig.Context, err)
 		}
 
-		return m.tunnelFactory(hostname, routeConfig, clientset, restConfig, m.config.HTTP.ListenAddr, m.config.Verbose), nil
+		return m.tunnelFactory(hostname, routeConfig, clientset, restConfig, m.config.Verbose), nil
 	})
 }
 
@@ -79,8 +79,7 @@ func (m *Manager) idleCleanupLoop() {
 
 func (m *Manager) cleanupIdleTunnels() {
 	m.tunnels.closeIdle(m.config.HTTP.IdleTimeout, func(hostname string, tun TunnelHandle) {
-		log.Printf("Tunnel stopped: %s://%s%s (idle for %v)",
-			tun.Scheme(), hostname, m.config.HTTP.ListenAddr, tun.IdleDuration().Round(time.Second))
+		log.Printf("Tunnel stopped: %s (idle for %v)", hostname, tun.IdleDuration().Round(time.Second))
 	})
 
 	// TCP idle timeout falls back to HTTP idle timeout if not specified

@@ -1,10 +1,12 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -174,12 +176,12 @@ func (f *fakeAPIServer) activeConnections() int {
 
 func (f *fakeAPIServer) newTunnel() *Tunnel {
 	cfg := config.K8sRouteConfig{Namespace: "ns", Pod: "pod", Port: 80}
-	return NewTunnel("test.localhost", cfg, f.clientset, f.restConfig, "", false)
+	return NewTunnel("test.localhost", cfg, f.clientset, f.restConfig, false)
 }
 
 func (f *fakeAPIServer) newServiceTunnel() *Tunnel {
 	cfg := config.K8sRouteConfig{Namespace: "ns", Service: "svc", Port: 80}
-	return NewTunnel("test.localhost", cfg, f.clientset, f.restConfig, "", false)
+	return NewTunnel("test.localhost", cfg, f.clientset, f.restConfig, false)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -212,10 +214,17 @@ func dialTunnel(t *testing.T, tun *Tunnel) net.Conn {
 func TestFakeAPIServer_ForwardsTraffic(t *testing.T) {
 	f := newFakeAPIServer(t)
 	tun := f.newTunnel()
-	if err := tun.Start(context.Background()); err != nil {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	err := tun.Start(context.Background())
+	log.SetOutput(os.Stderr)
+	if err != nil {
 		t.Fatal(err)
 	}
 	defer tun.Stop()
+	if want := "Tunnel started: test.localhost -> ns/pod/pod:80\n"; !strings.HasSuffix(logs.String(), want) {
+		t.Errorf("logs = %q, want %q", logs.String(), want)
+	}
 
 	conn := dialTunnel(t, tun)
 	if _, err := conn.Write([]byte("ping")); err != nil {

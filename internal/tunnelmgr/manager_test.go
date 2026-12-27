@@ -1,7 +1,10 @@
 package tunnelmgr
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -181,8 +184,7 @@ func TestGetOrCreateTunnel_RemovesFailedTunnel(t *testing.T) {
 	factoryCalled := false
 	newTunnel := newMockTunnel(false)
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		factoryCalled = true
 		return newTunnel
 	}
@@ -229,11 +231,17 @@ func TestCleanupIdleTunnels_StopsIdleTunnels(t *testing.T) {
 	m.tunnels.byKey["active.localhost"] = activeTunnel
 
 	// Act
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
 	m.cleanupIdleTunnels()
+	log.SetOutput(os.Stderr)
 
 	// Assert
 	if !idleTunnel.wasStopped() {
 		t.Error("Expected idle tunnel to be stopped")
+	}
+	if want := "Tunnel stopped: idle.localhost (idle for 1h0m0s)"; !strings.Contains(logs.String(), want) {
+		t.Errorf("logs = %q, want %q", logs.String(), want)
 	}
 	if activeTunnel.wasStopped() {
 		t.Error("Expected active tunnel to NOT be stopped")
@@ -256,7 +264,7 @@ func TestGetOrCreate_RefusedAfterShutdown(t *testing.T) {
 		5432: {Context: "test", Namespace: "default", Service: "postgres", Port: 5432},
 	}
 	m := NewManager(cfg)
-	m.tunnelFactory = func(string, config.K8sRouteConfig, kubernetes.Interface, *rest.Config, string, bool) TunnelHandle {
+	m.tunnelFactory = func(string, config.K8sRouteConfig, kubernetes.Interface, *rest.Config, bool) TunnelHandle {
 		t.Error("tunnel created after Shutdown")
 		return newMockTunnel(false)
 	}
@@ -275,7 +283,7 @@ func TestGetOrCreateTunnel_StaticRouteInAnyCase(t *testing.T) {
 	m := NewManager(testConfig(map[string]config.K8sRouteConfig{
 		"test.localhost": {Context: "test", Namespace: "default", Service: "test", Port: 80},
 	}))
-	m.tunnelFactory = func(string, config.K8sRouteConfig, kubernetes.Interface, *rest.Config, string, bool) TunnelHandle {
+	m.tunnelFactory = func(string, config.K8sRouteConfig, kubernetes.Interface, *rest.Config, bool) TunnelHandle {
 		return newMockTunnel(false)
 	}
 	m.clientFactory.InjectClient(nil, "test", nil, nil)
@@ -345,8 +353,7 @@ func TestGetOrCreateTunnel_DynamicRouteResolution(t *testing.T) {
 	// Set up factory to capture what config was used
 	var capturedConfig config.K8sRouteConfig
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		capturedConfig = cfg
 		return newMockTunnel(false)
 	}
@@ -389,8 +396,7 @@ func TestGetOrCreateTunnel_DynamicContextsAllowlist(t *testing.T) {
 
 	var created []string
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		created = append(created, hostname)
 		return newMockTunnel(false)
 	}
@@ -428,8 +434,7 @@ func TestGetOrCreateTunnel_DynamicContextsIgnoredForStaticRoutes(t *testing.T) {
 	cfg.HTTP.K8s.DynamicContexts = []string{"dev"}
 	m := NewManager(cfg)
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		return newMockTunnel(false)
 	}
 	m.clientFactory.InjectClient(nil, "prod", nil, nil)
@@ -491,8 +496,7 @@ func TestManager_ConcurrentGetOrCreateTunnel(t *testing.T) {
 
 	// Set up factory
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		return newMockTunnel(false)
 	}
 

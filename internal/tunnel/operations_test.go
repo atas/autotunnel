@@ -68,7 +68,7 @@ func (e *testError) Error() string {
 }
 
 func TestTunnel_ConcurrentTouchCalls(t *testing.T) {
-	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, ":8989", false)
+	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, false)
 
 	var wg sync.WaitGroup
 	const goroutines = 100

@@ -86,8 +86,7 @@ func TestGetOrCreateTCPTunnel_RemovesFailedTunnel(t *testing.T) {
 	factoryCalled := false
 	newTunnel := newMockTunnel(false)
 	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config,
-		listenAddr string, verbose bool) TunnelHandle {
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
 		factoryCalled = true
 		return newTunnel
 	}

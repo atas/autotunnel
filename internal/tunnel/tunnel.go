@@ -42,10 +42,9 @@ func (s State) String() string {
 type Tunnel struct {
 	mu sync.RWMutex
 
-	hostname   string
-	config     config.K8sRouteConfig
-	listenAddr string
-	verbose    bool
+	hostname string
+	config   config.K8sRouteConfig
+	verbose  bool
 
 	clientset  kubernetes.Interface
 	restConfig *rest.Config
@@ -62,13 +61,12 @@ type Tunnel struct {
 	lastError error
 }
 
-func NewTunnel(hostname string, cfg config.K8sRouteConfig, clientset kubernetes.Interface, restConfig *rest.Config, listenAddr string, verbose bool) *Tunnel {
+func NewTunnel(hostname string, cfg config.K8sRouteConfig, clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) *Tunnel {
 	return &Tunnel{
 		hostname:   hostname,
 		config:     cfg,
 		clientset:  clientset,
 		restConfig: restConfig,
-		listenAddr: listenAddr,
 		verbose:    verbose,
 		state:      StateIdle,
 		lastAccess: time.Now(),
