@@ -225,10 +225,15 @@ func (t *Tunnel) failForward(stopChan chan struct{}, err error) {
 // two ways.
 //
 // A stream cannot be opened. The far end acknowledges a new stream as soon as it arrives, before
-// any bytes reach the backend, so a failure says the connection is dead and nothing
+// any bytes reach the backend, so a failure says the connection is dead or blocked, and nothing
 // about how quiet or slow the backend is. client-go only logs it and keeps listening,
 // so without this a black-holed connection stays Running: every new connection waits
 // out the stream timeout and is dropped, and none of them gets a fresh tunnel.
+//
+// A local client that has stopped reading causes the same failure. All streams share the
+// connection and SPDY as implemented here has no flow control per stream, so the data nobody
+// reads blocks the acknowledgements too. Replacing the tunnel is still right: every connection on
+// it is stuck until that client reads again, and with a new tunnel the others can reconnect.
 //
 // client-go closes the connection, because the far end reported that the pod is gone or
 // refused the connection. client-go does that before it closes the local connection, and
