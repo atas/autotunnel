@@ -35,21 +35,18 @@ import (
 )
 
 func TestJumpHandler_discoverJumpPod_DirectPod(t *testing.T) {
-	route := jumpRoute(config.ViaConfig{Pod: "my-jump-pod", Container: "main"})
+	route := jumpRoute(config.ViaConfig{Pod: "my-jump-pod"})
 
 	clientset := fake.NewSimpleClientset()
 	handler := NewJumpHandler(route, clientset, nil, false)
 
-	podName, containerName, err := handler.discoverJumpPod(context.Background())
+	podName, err := handler.discoverJumpPod(context.Background())
 	if err != nil {
 		t.Fatalf("discoverJumpPod failed: %v", err)
 	}
 
 	if podName != "my-jump-pod" {
 		t.Errorf("Expected pod name 'my-jump-pod', got %q", podName)
-	}
-	if containerName != "main" {
-		t.Errorf("Expected container name 'main', got %q", containerName)
 	}
 }
 
@@ -85,20 +82,17 @@ func TestJumpHandler_discoverJumpPod_ViaService(t *testing.T) {
 
 	clientset := fake.NewSimpleClientset(svc, pod)
 
-	route := jumpRoute(config.ViaConfig{Service: "jump-svc", Container: "sidecar"})
+	route := jumpRoute(config.ViaConfig{Service: "jump-svc"})
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
-	podName, containerName, err := handler.discoverJumpPod(context.Background())
+	podName, err := handler.discoverJumpPod(context.Background())
 	if err != nil {
 		t.Fatalf("discoverJumpPod failed: %v", err)
 	}
 
 	if podName != "jump-pod-abc123" {
 		t.Errorf("Expected pod name 'jump-pod-abc123', got %q", podName)
-	}
-	if containerName != "sidecar" {
-		t.Errorf("Expected container name 'sidecar', got %q", containerName)
 	}
 }
 
@@ -109,7 +103,7 @@ func TestJumpHandler_discoverJumpPod_ServiceNotFound(t *testing.T) {
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
-	_, _, err := handler.discoverJumpPod(context.Background())
+	_, err := handler.discoverJumpPod(context.Background())
 	if err == nil {
 		t.Fatal("Expected error for nonexistent service, got nil")
 	}
@@ -135,7 +129,7 @@ func TestJumpHandler_discoverJumpPod_NoPodsFound(t *testing.T) {
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
-	_, _, err := handler.discoverJumpPod(context.Background())
+	_, err := handler.discoverJumpPod(context.Background())
 	if err == nil {
 		t.Fatal("Expected error for no pods found, got nil")
 	}
@@ -552,16 +546,13 @@ func TestJumpHandler_discoverJumpPod_WithCreate(t *testing.T) {
 
 	handler := NewJumpHandler(route, clientset, nil, false)
 
-	podName, containerName, err := handler.discoverJumpPod(context.Background())
+	podName, err := handler.discoverJumpPod(context.Background())
 	if err != nil {
 		t.Fatalf("discoverJumpPod failed: %v", err)
 	}
 
 	if podName != "autotunnel-jump" {
 		t.Errorf("expected pod name 'autotunnel-jump', got %q", podName)
-	}
-	if containerName != "" {
-		t.Errorf("expected empty container name, got %q", containerName)
 	}
 }
 
@@ -933,6 +924,9 @@ type fakeExecProcess func(stdin io.Reader, stdout, stderr io.WriteCloser)
 func fakeExecHandler(t *testing.T, process fakeExecProcess) *JumpHandler {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("container"); got != "main" {
+			t.Errorf("exec container = %q, want main", got)
+		}
 		if _, err := httpstream.Handshake(r, w, []string{"v4.channel.k8s.io"}); err != nil {
 			return
 		}
@@ -974,7 +968,7 @@ func fakeExecHandler(t *testing.T, process fakeExecProcess) *JumpHandler {
 	}
 	route := config.JumpRouteConfig{
 		Namespace: "test-ns",
-		Via:       config.ViaConfig{Pod: "jump"},
+		Via:       config.ViaConfig{Pod: "jump", Container: "main"},
 		Target:    config.TargetConfig{Host: "db.internal", Port: 6379},
 	}
 	return NewJumpHandler(route, clientset, restConfig, false)

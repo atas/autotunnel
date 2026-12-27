@@ -58,19 +58,9 @@ func NewJumpHandler(route config.JumpRouteConfig, clientset kubernetes.Interface
 // HandleConnection forwards a TCP connection through the jump pod using exec + socat/nc
 func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, localPort int) error {
 	// Discover the jump pod
-	podName, containerName, err := h.discoverJumpPod(ctx)
+	podName, err := h.discoverJumpPod(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to discover jump pod: %w", err)
-	}
-
-	if h.verbose {
-		if h.route.Via.Service != "" {
-			log.Printf("[jump:%d] Connecting via service %s (pod %s/%s) to %s:%d",
-				localPort, h.route.Via.Service, h.route.Namespace, podName, h.route.Target.Host, h.route.Target.Port)
-		} else {
-			log.Printf("[jump:%d] Connecting via pod %s/%s to %s:%d",
-				localPort, h.route.Namespace, podName, h.route.Target.Host, h.route.Target.Port)
-		}
 	}
 
 	cmd, err := h.buildForwardCommand()
@@ -85,14 +75,12 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 		SubResource("exec")
 
 	execOpts := &corev1.PodExecOptions{
-		Command: []string{"sh", "-c", cmd},
-		Stdin:   true,
-		Stdout:  true,
-		Stderr:  true,
-		TTY:     false,
-	}
-	if containerName != "" {
-		execOpts.Container = containerName
+		Container: h.route.Via.Container,
+		Command:   []string{"sh", "-c", cmd},
+		Stdin:     true,
+		Stdout:    true,
+		Stderr:    true,
+		TTY:       false,
 	}
 
 	req.VersionedParams(execOpts, scheme.ParameterCodec)
@@ -216,28 +204,26 @@ func (c *connReadWriter) extendGrace() {
 	}
 }
 
-func (h *JumpHandler) discoverJumpPod(ctx context.Context) (podName string, containerName string, err error) {
-	containerName = h.route.Via.Container
-
+func (h *JumpHandler) discoverJumpPod(ctx context.Context) (string, error) {
 	if h.route.Via.Pod != "" {
 		// Ensure pod exists (create if configured and doesn't exist)
 		if err := h.ensureJumpPodExists(ctx); err != nil {
-			return "", "", err
+			return "", err
 		}
-		return h.route.Via.Pod, containerName, nil
+		return h.route.Via.Pod, nil
 	}
 
 	svc, err := k8sutil.GetService(ctx, h.clientset, h.route.Namespace, h.route.Via.Service)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to get service %s: %w", h.route.Via.Service, err)
+		return "", fmt.Errorf("failed to get service %s: %w", h.route.Via.Service, err)
 	}
 
 	pod, err := k8sutil.FindReadyPod(ctx, h.clientset, svc)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 
-	return pod.Name, containerName, nil
+	return pod.Name, nil
 }
 
 func (h *JumpHandler) buildForwardCommand() (string, error) {
