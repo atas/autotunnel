@@ -1,11 +1,15 @@
 package tcpserver
 
 import (
+	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
+	"github.com/atas/autotunnel/internal/testutil"
 	"github.com/atas/autotunnel/internal/tunnelmgr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -13,14 +17,16 @@ import (
 
 // mockManager implements Manager interface for testing
 type mockManager struct {
-	getTCPTunnelCalls []int
-	tunnelToReturn    tunnelmgr.TunnelHandle
-	errorToReturn     error
+	tunnelToReturn tunnelmgr.TunnelHandle
+	errorToReturn  error
 }
 
 func (m *mockManager) GetOrCreateTCPTunnel(port int) (tunnelmgr.TunnelHandle, error) {
-	m.getTCPTunnelCalls = append(m.getTCPTunnelCalls, port)
-	return m.tunnelToReturn, m.errorToReturn
+	if m.errorToReturn != nil {
+		return nil, m.errorToReturn
+	}
+	m.tunnelToReturn.Acquire() // as the real manager does
+	return m.tunnelToReturn, nil
 }
 
 func (m *mockManager) GetClientForContext(kubeconfigPaths []string, contextName string) (*kubernetes.Clientset, *rest.Config, error) {
@@ -40,35 +46,13 @@ func testConfig(tcpRoutes map[int]config.TCPRouteConfig) *config.Config {
 	}
 }
 
-func TestNewServer(t *testing.T) {
-	cfg := testConfig(map[int]config.TCPRouteConfig{
-		19100: {Context: "test", Namespace: "ns", Service: "svc", Port: 80},
-	})
-	mgr := &mockManager{}
-
-	s := NewServer(cfg, mgr)
-
-	if s.config != cfg {
-		t.Error("Expected config to be set")
-	}
-	if s.manager != mgr {
-		t.Error("Expected manager to be set")
-	}
-	if s.listeners == nil {
-		t.Error("Expected listeners map to be initialized")
-	}
-	if s.ctx == nil {
-		t.Error("Expected context to be set")
-	}
-}
-
 func TestServer_StartShutdown(t *testing.T) {
 	// Use high ports to avoid conflicts
 	cfg := testConfig(map[int]config.TCPRouteConfig{
 		19100: {Context: "test", Namespace: "ns", Service: "svc", Port: 80},
 		19101: {Context: "test", Namespace: "ns", Service: "svc2", Port: 81},
 	})
-	mgr := &mockManager{}
+	mgr := &mockManager{errorToReturn: errors.New("refused by the test")}
 	s := NewServer(cfg, mgr)
 
 	// Start server
@@ -77,30 +61,85 @@ func TestServer_StartShutdown(t *testing.T) {
 		t.Fatalf("Failed to start server: %v", err)
 	}
 
-	// Verify listeners were created
-	s.mu.RLock()
-	if len(s.listeners) != 2 {
-		t.Errorf("Expected 2 listeners, got %d", len(s.listeners))
+	addrs := []string{"127.0.0.1:19100", "127.0.0.1:19101"}
+	if hasIPv6Loopback() {
+		addrs = append(addrs, "[::1]:19100", "[::1]:19101")
 	}
-	s.mu.RUnlock()
+	for _, addr := range addrs {
+		if !accepts(addr) {
+			t.Errorf("%s does not accept connections", addr)
+		}
+	}
 
-	// Note: We don't test actual connections here because that would require
-	// a fully mocked tunnel chain. We just verify listeners exist and ports are bound.
-
-	// Shutdown
 	s.Shutdown()
 
-	// Verify listeners were stopped
-	s.mu.RLock()
-	if len(s.listeners) != 0 {
-		t.Errorf("Expected 0 listeners after shutdown, got %d", len(s.listeners))
+	for _, addr := range addrs {
+		if accepts(addr) {
+			t.Errorf("%s still accepts connections after shutdown", addr)
+		}
 	}
-	s.mu.RUnlock()
+}
 
-	// Verify ports are released (connection should fail)
-	_, err = net.DialTimeout("tcp", "127.0.0.1:19100", 100*time.Millisecond)
-	if err == nil {
-		t.Error("Expected connection to fail after shutdown")
+func accepts(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+func hasIPv6Loopback() bool {
+	l, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		return false
+	}
+	l.Close()
+	return true
+}
+
+// Clients that try ::1 first for "localhost" would reach the other process.
+func TestServer_Start_WarnsWhenIPv6LoopbackIsTaken(t *testing.T) {
+	other, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("No IPv6 loopback: %v", err)
+	}
+	defer other.Close()
+	port := other.Addr().(*net.TCPAddr).Port
+
+	logs := testutil.CaptureLog(t)
+
+	s := NewServer(testConfig(map[int]config.TCPRouteConfig{
+		port: {Context: "test", Namespace: "ns", Service: "svc", Port: 80},
+	}), &mockManager{})
+	if err := s.Start(); err != nil {
+		t.Fatalf("A busy [::1] port must not fail the start: %v", err)
+	}
+	s.Shutdown()
+
+	if want := fmt.Sprintf("another process listens on [::1]:%d", port); !strings.Contains(logs.String(), want) {
+		t.Errorf("logs = %q, want a warning with %q", logs.String(), want)
+	}
+}
+
+func TestAcceptLoop_BacksOffWhenAcceptFails(t *testing.T) {
+	s := NewServer(testConfig(nil), &mockManager{})
+	_, listener := testutil.HoldPort(t)
+	failing := &testutil.FailingListener{Listener: listener}
+	s.serve(5432, failing, s.handleConnection)
+	time.Sleep(200 * time.Millisecond)
+
+	// 5, 10, 20, 40, 80 and 160ms apart
+	if got := failing.Accepts.Load(); got > 10 {
+		t.Errorf("Accept called %d times in 200ms, want a handful", got)
+	}
+
+	done := make(chan struct{})
+	go func() { s.Shutdown(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not return")
 	}
 }
 
@@ -136,22 +175,16 @@ func TestServer_Start_NoRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to start server with no routes: %v", err)
 	}
-	defer s.Shutdown()
-
-	s.mu.RLock()
-	if len(s.listeners) != 0 {
-		t.Errorf("Expected 0 listeners for empty routes, got %d", len(s.listeners))
-	}
-	s.mu.RUnlock()
+	s.Shutdown()
 }
 
 func TestServer_Shutdown_MultipleCallsSafe(t *testing.T) {
 	cfg := testConfig(map[int]config.TCPRouteConfig{
 		19500: {Context: "test", Namespace: "ns", Service: "svc", Port: 80},
 	})
-	mgr := &mockManager{}
-	s := NewServer(cfg, mgr)
+	NewServer(cfg, &mockManager{}).Shutdown() // before Start
 
+	s := NewServer(cfg, &mockManager{})
 	err := s.Start()
 	if err != nil {
 		t.Fatalf("Failed to start server: %v", err)
@@ -162,12 +195,24 @@ func TestServer_Shutdown_MultipleCallsSafe(t *testing.T) {
 	s.Shutdown()
 	s.Shutdown()
 
-	// After shutdown, listeners should be empty
-	s.mu.RLock()
-	if len(s.listeners) != 0 {
-		t.Errorf("Expected 0 listeners after shutdown, got %d", len(s.listeners))
+	if accepts("127.0.0.1:19500") {
+		t.Error("Port still accepts connections after shutdown")
 	}
-	s.mu.RUnlock()
+}
+
+// recordingManager reports what each connection asks for, and refuses it.
+type recordingManager struct {
+	asked chan string
+}
+
+func (m *recordingManager) GetOrCreateTCPTunnel(port int) (tunnelmgr.TunnelHandle, error) {
+	m.asked <- fmt.Sprintf("tunnel for %d", port)
+	return nil, errors.New("refused by the test")
+}
+
+func (m *recordingManager) GetClientForContext(_ []string, contextName string) (*kubernetes.Clientset, *rest.Config, error) {
+	m.asked <- "client for " + contextName
+	return nil, nil, errors.New("refused by the test")
 }
 
 func TestServer_Start_MixedRoutesAndJump(t *testing.T) {
@@ -181,7 +226,7 @@ func TestServer_Start_MixedRoutesAndJump(t *testing.T) {
 				},
 				Jump: map[int]config.JumpRouteConfig{
 					19601: {
-						Context:   "test",
+						Context:   "jump-context",
 						Namespace: "ns",
 						Via: config.ViaConfig{
 							Pod: "jump-pod",
@@ -195,7 +240,7 @@ func TestServer_Start_MixedRoutesAndJump(t *testing.T) {
 			},
 		},
 	}
-	mgr := &mockManager{}
+	mgr := &recordingManager{asked: make(chan string, 1)}
 	s := NewServer(cfg, mgr)
 
 	err := s.Start()
@@ -204,23 +249,27 @@ func TestServer_Start_MixedRoutesAndJump(t *testing.T) {
 	}
 	defer s.Shutdown()
 
-	// Should have both listeners
-	s.mu.RLock()
-	if len(s.listeners) != 2 {
-		t.Errorf("Expected 2 listeners (route + jump), got %d", len(s.listeners))
+	// A route asks for a tunnel, a jump for a client, whichever loopback address is used
+	want := map[string]string{
+		"127.0.0.1:19600": "tunnel for 19600",
+		"127.0.0.1:19601": "client for jump-context",
 	}
-	// Verify route listener
-	if pl, exists := s.listeners[19600]; !exists {
-		t.Error("Expected listener for route port 19600")
-	} else if pl.listenerType != listenerTypeRoute {
-		t.Errorf("Port 19600 should be route type, got %v", pl.listenerType)
+	if hasIPv6Loopback() {
+		want["[::1]:19600"] = "tunnel for 19600"
+		want["[::1]:19601"] = "client for jump-context"
 	}
-	// Verify jump listener
-	if pl, exists := s.listeners[19601]; !exists {
-		t.Error("Expected listener for jump port 19601")
-	} else if pl.listenerType != listenerTypeJump {
-		t.Errorf("Port 19601 should be jump type, got %v", pl.listenerType)
+	for addr, asked := range want {
+		if !accepts(addr) {
+			t.Errorf("%s does not accept connections", addr)
+			continue
+		}
+		select {
+		case got := <-mgr.asked:
+			if got != asked {
+				t.Errorf("connection to %s asked for a %s, want a %s", addr, got, asked)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("connection to %s was not handled", addr)
+		}
 	}
-	s.mu.RUnlock()
 }
-

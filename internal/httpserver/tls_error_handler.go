@@ -1,66 +1,33 @@
 package httpserver
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"time"
 )
 
-type tlsErrorType int
-
-const (
-	tlsErrorSNIExtraction tlsErrorType = iota
-	tlsErrorRouteNotFound
-	tlsErrorTunnelStartup
-	tlsErrorBackendConnection
-	tlsErrorForwarding
-)
-
-func (e tlsErrorType) statusCode() int {
-	switch e {
-	case tlsErrorRouteNotFound:
-		return http.StatusNotFound
-	case tlsErrorSNIExtraction:
-		return http.StatusBadRequest
-	default:
-		return http.StatusBadGateway
-	}
-}
-
-// sendTLSErrorPage generates a self-signed cert, completes TLS handshake,
-// and returns an HTTP error. Without this, browsers just show "connection reset".
-func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname string, errType tlsErrorType, errMsg string) {
-	if s.tlsErrorCertProvider == nil {
-		return
-	}
-
-	if hostname == "" {
-		hostname = "unknown.localhost"
-	}
-
-	cert, err := s.tlsErrorCertProvider.GetCertificate(hostname)
-	if err != nil {
-		if s.config.Verbose {
-			log.Printf("[tls] [%s] Failed to generate error cert: %v", hostname, err)
-		}
-		return
-	}
-	if cert == nil {
+// sendTLSErrorPage completes the TLS handshake with a self-signed certificate and
+// returns an HTTP error. Without this, browsers just show "connection reset".
+func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname string, statusCode int, errMsg string) {
+	if s.tlsErrorCert == nil {
 		return
 	}
 
 	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{*cert},
+		Certificates: []tls.Certificate{*s.tlsErrorCert},
 		MinVersion:   tls.VersionTLS12,
 	}
 
 	// we already consumed the ClientHello, need to replay it for TLS handshake
-	replayConn := &replayConn{
-		Conn:    conn,
-		initial: clientHello,
+	replayConn := &peekConn{
+		Conn:   conn,
+		reader: bufio.NewReader(io.MultiReader(bytes.NewReader(clientHello), conn)),
 	}
 
 	tlsConn := tls.Server(replayConn, tlsConfig)
@@ -80,8 +47,7 @@ func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname st
 		return
 	}
 
-	statusCode := errType.statusCode()
-	body := renderErrorPage(statusCode, hostname, errMsg)
+	body := []byte(errMsg)
 
 	response := fmt.Sprintf(
 		"HTTP/1.1 %d %s\r\n"+
@@ -96,24 +62,4 @@ func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname st
 
 	_, _ = tlsConn.Write([]byte(response))
 	_, _ = tlsConn.Write(body)
-}
-
-type replayConn struct {
-	net.Conn
-	initial  []byte
-	replayed bool
-}
-
-func (r *replayConn) Read(b []byte) (int, error) {
-	if !r.replayed && len(r.initial) > 0 {
-		n := copy(b, r.initial)
-		if n >= len(r.initial) {
-			r.replayed = true
-			r.initial = nil
-		} else {
-			r.initial = r.initial[n:]
-		}
-		return n, nil
-	}
-	return r.Conn.Read(b)
 }

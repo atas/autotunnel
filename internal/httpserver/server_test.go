@@ -1,16 +1,8 @@
 package httpserver
 
 import (
-	"bufio"
-	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -67,130 +59,16 @@ func TestPeekConn_IsTLS(t *testing.T) {
 
 			// Create peekConn and test
 			pc := newPeekConn(server)
-			result := pc.isTLS()
+			result, err := pc.isTLS()
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			if result != tt.expected {
 				t.Errorf("isTLS() = %v, expected %v", result, tt.expected)
 			}
 		})
 	}
-}
-
-func TestExtractSNI(t *testing.T) {
-	tests := []struct {
-		name        string
-		sni         string
-		expectError bool
-	}{
-		{
-			name:        "simple hostname",
-			sni:         "example.com",
-			expectError: false,
-		},
-		{
-			name:        "subdomain",
-			sni:         "argocd.localhost",
-			expectError: false,
-		},
-		{
-			name:        "deep subdomain",
-			sni:         "api.v1.example.com",
-			expectError: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Generate a real TLS ClientHello with the SNI
-			clientHello := generateClientHello(tt.sni)
-
-			sni, err := extractSNI(clientHello)
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("expected error but got none")
-				}
-				return
-			}
-
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-				return
-			}
-
-			if sni != tt.sni {
-				t.Errorf("extractSNI() = %q, expected %q", sni, tt.sni)
-			}
-		})
-	}
-}
-
-func TestExtractSNI_InvalidData(t *testing.T) {
-	tests := []struct {
-		name string
-		data []byte
-	}{
-		{
-			name: "empty data",
-			data: []byte{},
-		},
-		{
-			name: "too short",
-			data: []byte{0x16, 0x03},
-		},
-		{
-			name: "not TLS handshake",
-			data: []byte{0x15, 0x03, 0x01, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00},
-		},
-		{
-			name: "HTTP request",
-			data: []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := extractSNI(tt.data)
-			if err == nil {
-				t.Errorf("expected error for invalid data, got none")
-			}
-		})
-	}
-}
-
-func TestMuxListener_ProtocolDetection(t *testing.T) {
-	// Create a mux listener on a random port
-	mux, err := newMuxListener("127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Failed to create muxListener: %v", err)
-	}
-	defer func() { _ = mux.Close() }()
-
-	addr := mux.Listener.Addr().String()
-
-	// Test HTTP detection
-	t.Run("HTTP connection detected", func(t *testing.T) {
-		conn, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("Failed to connect: %v", err)
-		}
-		defer func() { _ = conn.Close() }()
-
-		// Send HTTP request
-		_, _ = conn.Write([]byte("GET / HTTP/1.1\r\nHost: test.localhost\r\n\r\n"))
-
-		// Accept from the main listener
-		accepted, err := mux.Listener.Accept()
-		if err != nil {
-			t.Fatalf("Failed to accept: %v", err)
-		}
-		defer func() { _ = accepted.Close() }()
-
-		// Wrap and check
-		pc := newPeekConn(accepted)
-		if pc.isTLS() {
-			t.Error("HTTP connection incorrectly detected as TLS")
-		}
-	})
 }
 
 // generateClientHello creates a minimal TLS 1.2 ClientHello with SNI extension
@@ -256,160 +134,6 @@ func generateClientHello(serverName string) []byte {
 	return record
 }
 
-func TestHTTPProxyHeaders(t *testing.T) {
-	// Create a test backend that checks headers
-	var receivedProto string
-	var receivedHost string
-	var receivedFor string
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedProto = r.Header.Get("X-Forwarded-Proto")
-		receivedHost = r.Header.Get("X-Forwarded-Host")
-		receivedFor = r.Header.Get("X-Forwarded-For")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("OK"))
-	}))
-	defer backend.Close()
-
-	backendURL := backend.URL
-
-	t.Run("X-Forwarded headers are set", func(t *testing.T) {
-		req, _ := http.NewRequest("GET", backendURL, nil)
-		req.Host = "test.localhost:8989"
-		req.Header.Set("X-Forwarded-Proto", "https")
-		req.Header.Set("X-Forwarded-Host", "test.localhost:8989")
-		req.Header.Set("X-Forwarded-For", "127.0.0.1")
-
-		client := &http.Client{}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Expected 200, got %d", resp.StatusCode)
-		}
-
-		// Verify headers were received by backend
-		if receivedProto != "https" {
-			t.Errorf("Expected X-Forwarded-Proto 'https', got %q", receivedProto)
-		}
-		if receivedHost != "test.localhost:8989" {
-			t.Errorf("Expected X-Forwarded-Host 'test.localhost:8989', got %q", receivedHost)
-		}
-		if receivedFor != "127.0.0.1" {
-			t.Errorf("Expected X-Forwarded-For '127.0.0.1', got %q", receivedFor)
-		}
-	})
-}
-
-func TestTLSPassthrough_EndToEnd(t *testing.T) {
-	// Create a TLS backend server
-	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("Hello from TLS backend"))
-	}))
-	defer backend.Close()
-
-	// Get the backend's address
-	backendAddr := backend.Listener.Addr().String()
-
-	// Create a simple TLS passthrough - connect to backend directly
-	t.Run("TLS connection works", func(t *testing.T) {
-		// Connect via TLS
-		conf := &tls.Config{
-			InsecureSkipVerify: true,
-		}
-		conn, err := tls.Dial("tcp", backendAddr, conf)
-		if err != nil {
-			t.Fatalf("TLS dial failed: %v", err)
-		}
-		defer func() { _ = conn.Close() }()
-
-		// Send HTTP request over TLS
-		_, _ = fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: test\r\n\r\n")
-
-		// Read response
-		reader := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(reader, nil)
-		if err != nil {
-			t.Fatalf("Failed to read response: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Expected 200, got %d", resp.StatusCode)
-		}
-
-		body, _ := io.ReadAll(resp.Body)
-		if !strings.Contains(string(body), "TLS backend") {
-			t.Errorf("Unexpected body: %s", body)
-		}
-	})
-}
-
-func TestSNIExtraction_RealTLSClientHello(t *testing.T) {
-	// Create a TLS server
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	// Get certificate for client
-	cert := server.Certificate()
-	certPool := x509.NewCertPool()
-	certPool.AddCert(cert)
-
-	// Create a listener to capture the ClientHello
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Failed to create listener: %v", err)
-	}
-	defer listener.Close()
-
-	addr := listener.Addr().String()
-	testSNI := "test.example.com"
-
-	// Client goroutine - will send real TLS ClientHello
-	go func() {
-		time.Sleep(50 * time.Millisecond) // Let server start accepting
-		conf := &tls.Config{
-			ServerName:         testSNI,
-			InsecureSkipVerify: true,
-		}
-		conn, err := tls.Dial("tcp", addr, conf)
-		if err != nil {
-			// Expected to fail since we're not completing handshake
-			return
-		}
-		conn.Close()
-	}()
-
-	// Accept and read ClientHello
-	conn, err := listener.Accept()
-	if err != nil {
-		t.Fatalf("Accept failed: %v", err)
-	}
-	defer conn.Close()
-
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 16384)
-	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read failed: %v", err)
-	}
-
-	// Extract SNI from real ClientHello
-	sni, err := extractSNI(buf[:n])
-	if err != nil {
-		t.Fatalf("extractSNI failed: %v", err)
-	}
-
-	if sni != testSNI {
-		t.Errorf("Expected SNI %q, got %q", testSNI, sni)
-	}
-}
-
 func TestPeekConn_ReadAfterPeek(t *testing.T) {
 	// Verify that data can still be read after peeking
 	client, server := net.Pipe()
@@ -426,7 +150,7 @@ func TestPeekConn_ReadAfterPeek(t *testing.T) {
 	pc := newPeekConn(server)
 
 	// Peek at first byte
-	peeked, err := pc.Peek(1)
+	peeked, err := pc.reader.Peek(1)
 	if err != nil {
 		t.Fatalf("Peek failed: %v", err)
 	}
@@ -445,24 +169,6 @@ func TestPeekConn_ReadAfterPeek(t *testing.T) {
 	}
 }
 
-func TestMuxListener_HTTPListener(t *testing.T) {
-	mux, err := newMuxListener("127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Failed to create muxListener: %v", err)
-	}
-	defer mux.Close()
-
-	httpLis := mux.httpListener()
-	if httpLis == nil {
-		t.Fatal("httpListener returned nil")
-	}
-
-	// Verify Addr() works
-	if httpLis.Addr() == nil {
-		t.Error("httpListener.Addr() returned nil")
-	}
-}
-
 // Shutdown right after Listen, before Serve has run, must still free the port.
 func TestServer_ShutdownAfterListenFreesPort(t *testing.T) {
 	cfg := testHTTPConfig()
@@ -474,19 +180,17 @@ func TestServer_ShutdownAfterListenFreesPort(t *testing.T) {
 	cfg.HTTP.ListenAddr = l.Addr().String()
 	_ = l.Close()
 
-	s := NewServer(cfg, &retryMockManager{})
+	s := NewServer(cfg, &mockManager{})
 	if err := s.Listen(); err != nil {
 		t.Fatal(err)
 	}
-	_ = s.Shutdown(context.Background())
+	s.Shutdown()
+	s.Shutdown() // a second call does nothing
 
-	served := make(chan error, 1)
-	go func() { served <- s.Serve() }()
+	served := make(chan struct{})
+	go func() { s.Serve(); close(served) }()
 	select {
-	case err := <-served:
-		if err != nil {
-			t.Errorf("Serve after Shutdown = %v, want nil", err)
-		}
+	case <-served:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Serve did not return after Shutdown")
 	}

@@ -13,6 +13,10 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
+        # A failed step ends the container, so the setup never counts as ready
+        set -e
+        rm -f /tmp/ready
+
         # Clean up any existing cluster
         kind delete cluster --name autotunnel-test 2>/dev/null || true
 
@@ -38,28 +42,22 @@ services:
         kubectl --kubeconfig=/output/kubeconfig apply -f /manifests/
 
         # Wait for pods to be ready
-        echo "Waiting for nginx pod..."
-        kubectl --kubeconfig=/output/kubeconfig wait --for=condition=ready pod -l app=nginx -n autotunnel-test --timeout=180s
-        echo "Waiting for echo pod..."
-        kubectl --kubeconfig=/output/kubeconfig wait --for=condition=ready pod -l app=echo -n autotunnel-test --timeout=180s
-        echo "Waiting for tcp-echo pod..."
-        kubectl --kubeconfig=/output/kubeconfig wait --for=condition=ready pod -l app=tcp-echo -n autotunnel-test --timeout=180s
-        echo "Waiting for tcp-echo-alt pod..."
-        kubectl --kubeconfig=/output/kubeconfig wait --for=condition=ready pod -l app=tcp-echo-alt -n autotunnel-test --timeout=180s
-        echo "Waiting for tcp-echo-standalone pod..."
-        kubectl --kubeconfig=/output/kubeconfig wait --for=condition=ready pod/tcp-echo-standalone -n autotunnel-test --timeout=180s
+        echo "Waiting for test pods..."
+        kubectl --kubeconfig=/output/kubeconfig wait --for=condition=available deployment --all -n autotunnel-test --timeout=180s
+        kubectl --kubeconfig=/output/kubeconfig wait --for=condition=ready pod --all -n autotunnel-test --timeout=180s
 
         echo "Cluster ready!"
+        touch /tmp/ready
         tail -f /dev/null
     healthcheck:
-      test: ["CMD", "sh", "-c", "kubectl --kubeconfig=/output/kubeconfig get nodes 2>/dev/null | grep -q Ready"]
-      interval: 10s
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 5s
       timeout: 5s
-      retries: 30
+      retries: 120 # Covers creating the cluster and both 180s waits
       start_period: 90s
 
   test:
-    image: golang:1.26.11-alpine
+    image: golang:1.27.5-alpine
     depends_on:
       kind:
         condition: service_healthy

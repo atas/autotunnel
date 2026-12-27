@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync"
+	"slices"
 
 	"github.com/fsnotify/fsnotify"
 )
@@ -15,7 +15,6 @@ import (
 // so the file needs no watch of its own.
 type fsnotifyNotifier struct {
 	w       *fsnotify.Watcher
-	mu      sync.Mutex
 	watched map[string]os.FileInfo // the directory each watch was added on
 	ev      chan struct{}
 	errs    chan error
@@ -44,12 +43,12 @@ func (n *fsnotifyNotifier) set(dirs []string, _ string) error {
 		want[dir] = true
 	}
 
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	live := n.w.WatchList()
 	for dir, fi := range n.watched {
 		// inotify watches the directory, not its path, so one deleted and created again at
-		// the same path needs a new watch
-		if now, err := os.Stat(dir); !want[dir] || err != nil || !os.SameFile(fi, now) {
+		// the same path needs a new watch. fsnotify also drops the watch by itself when the
+		// directory is deleted or moved, and it can be back here with the same inode.
+		if now, err := os.Stat(dir); !want[dir] || err != nil || !os.SameFile(fi, now) || !slices.Contains(live, dir) {
 			_ = n.w.Remove(dir)
 			delete(n.watched, dir)
 		}
@@ -64,7 +63,8 @@ func (n *fsnotifyNotifier) set(dirs []string, _ string) error {
 			err = n.w.Add(dir)
 		}
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+			// Missing is expected, and closed means the watcher is being stopped
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, fsnotify.ErrClosed) {
 				errs = append(errs, fmt.Errorf("%s: %w", dir, err))
 			}
 			continue

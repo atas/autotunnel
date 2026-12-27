@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,15 +9,41 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/atas/autotunnel/internal/k8sutil"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/httpstream" //nolint:staticcheck // client-go's portforward still takes these types
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
 )
 
+// startPortForward leaves the Starting state whatever happens: Running on success, and
+// otherwise here, so that the steps in openPortForward only have to return their errors.
 func (t *Tunnel) startPortForward(ctx context.Context) error {
+	err := t.openPortForward(ctx)
+	if err == nil {
+		return nil
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state != StateStarting {
+		return err // MarkFailed or Stop got in, and stays
+	}
+	t.closeStopChan()
+	if ctx.Err() != nil {
+		// The caller gave up. Back to Idle, so that another caller waiting for it can start it.
+		t.state = StateIdle
+		return ctx.Err()
+	}
+	t.lastError = err
+	t.state = StateFailed
+	return err
+}
+
+func (t *Tunnel) openPortForward(ctx context.Context) error {
 	podName, targetPort, err := t.discoverTargetPod(ctx)
 	if err != nil {
 		return err
@@ -48,7 +75,6 @@ func (t *Tunnel) discoverTargetPod(ctx context.Context) (podName string, port in
 
 	svc, err := k8sutil.GetService(ctx, t.clientset, t.config.Namespace, t.config.Service)
 	if err != nil {
-		t.setFailed(err)
 		return "", 0, fmt.Errorf("failed to get service: %w", err)
 	}
 
@@ -56,16 +82,14 @@ func (t *Tunnel) discoverTargetPod(ctx context.Context) (podName string, port in
 	// so we need to resolve to the actual container port
 	port, targetPortName := k8sutil.ResolveServicePort(svc, t.config.Port)
 
-	targetPod, err := k8sutil.FindReadyPod(ctx, t.clientset, t.config.Namespace, svc.Spec.Selector, t.config.Service)
+	targetPod, err := k8sutil.FindReadyPod(ctx, t.clientset, svc)
 	if err != nil {
-		t.setFailed(err)
 		return "", 0, err
 	}
 
 	if targetPortName != "" {
 		port, err = k8sutil.ResolveNamedPort(targetPod, targetPortName)
 		if err != nil {
-			t.setFailed(err)
 			return "", 0, err
 		}
 	}
@@ -86,20 +110,17 @@ func (t *Tunnel) createPortForwarder(podName string, targetPort int, stopChan, r
 
 	transport, upgrader, err := spdy.RoundTripperFor(t.restConfig)
 	if err != nil {
-		t.setFailed(err)
 		return nil, nil, fmt.Errorf("failed to create round tripper: %w", err)
 	}
 
 	dialer := streamWatchingDialer{
 		Dialer: spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, req.URL()),
-		onStreamError: func(err error) {
-			t.failForward(stopChan, fmt.Errorf("port forward stream failed: %w", err))
-		},
+		onDead: func(err error) { t.failForward(stopChan, err) },
 	}
 
 	t.mu.Lock()
 	if t.state != StateStarting {
-		// MarkFailed got in while we were looking up the pod
+		// MarkFailed or Stop got in while we were looking up the pod
 		err := t.lastError
 		t.mu.Unlock()
 		return nil, nil, fmt.Errorf("tunnel failed while starting: %w", err)
@@ -118,7 +139,6 @@ func (t *Tunnel) createPortForwarder(podName string, targetPort int, stopChan, r
 
 	fw, err := portforward.New(dialer, ports, stopChan, readyChan, out, errOut)
 	if err != nil {
-		t.setFailed(err)
 		return nil, nil, fmt.Errorf("failed to create port forwarder: %w", err)
 	}
 
@@ -140,41 +160,29 @@ func (t *Tunnel) waitForReady(ctx context.Context, fw *portforward.PortForwarder
 		if err == nil {
 			err = errors.New("port forward stopped before it was ready")
 		}
-		t.setFailed(err)
 		return fmt.Errorf("port forward failed: %w", err)
 
 	case <-ctx.Done():
-		t.mu.Lock()
-		t.closeStopChan()
-		if t.state == StateStarting {
-			t.state = StateIdle
-		}
-		t.mu.Unlock()
 		return ctx.Err()
 
 	case <-time.After(PortForwardReadyTimeout):
-		err := fmt.Errorf("timeout waiting for port forward to be ready")
-		t.setFailed(err)
-		return err
+		return errors.New("timeout waiting for port forward to be ready")
 	}
 }
 
 func (t *Tunnel) handleReady(fw *portforward.PortForwarder, errChan chan error, stopChan chan struct{}) error {
 	forwardedPorts, err := fw.GetPorts()
 	if err != nil {
-		t.setFailed(err)
 		return fmt.Errorf("failed to get forwarded ports: %w", err)
 	}
 
 	if len(forwardedPorts) == 0 {
-		err := fmt.Errorf("no ports were forwarded")
-		t.setFailed(err)
-		return err
+		return errors.New("no ports were forwarded")
 	}
 
 	t.mu.Lock()
 	if t.state != StateStarting {
-		// MarkFailed got in while the port-forward was coming up, and has stopped it
+		// MarkFailed or Stop got in while the port-forward was coming up, and has stopped it
 		err := t.lastError
 		t.mu.Unlock()
 		return fmt.Errorf("tunnel failed while starting: %w", err)
@@ -183,16 +191,8 @@ func (t *Tunnel) handleReady(fw *portforward.PortForwarder, errChan chan error, 
 	t.state = StateRunning
 	t.mu.Unlock()
 
-	scheme := t.config.Scheme
-	if scheme == "" {
-		scheme = "http"
-	}
-	target := t.config.Service
-	if t.config.Pod != "" {
-		target = "pod/" + t.config.Pod
-	}
-	log.Printf("Tunnel started: %s://%s%s -> %s/%s:%d",
-		scheme, t.hostname, t.listenAddr, t.config.Namespace, target, t.config.Port)
+	log.Printf("Tunnel started: %s -> %s/%s:%d",
+		t.hostname, t.config.Namespace, t.config.TargetDisplay(), t.config.Port)
 
 	// the port-forward can die anytime (pod restart, network issues, etc)
 	go t.monitorErrors(errChan, stopChan)
@@ -208,11 +208,11 @@ func (t *Tunnel) monitorErrors(errChan chan error, stopChan chan struct{}) {
 
 // failForward reports a problem with the port-forward that owns stopChan. It is
 // ignored if that port-forward was already stopped, so a late error from an old
-// one cannot fail its replacement.
+// one cannot fail its replacement. While the tunnel starts, Start reports the error.
 func (t *Tunnel) failForward(stopChan chan struct{}, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.stopChan != stopChan {
+	if t.stopChan != stopChan || t.state != StateRunning {
 		return
 	}
 	log.Printf("[%s] Port forward error: %v", t.hostname, err)
@@ -221,23 +221,29 @@ func (t *Tunnel) failForward(stopChan chan struct{}, err error) {
 	t.closeStopChan()
 }
 
-func (t *Tunnel) setFailed(err error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.lastError = err
-	t.state = StateFailed
-	t.closeStopChan()
-}
-
-// streamWatchingDialer reports when a stream cannot be opened on the port-forward
-// connection. The far end acknowledges a new stream as soon as it arrives, before
-// any bytes reach the backend, so a failure says the connection is dead and nothing
+// streamWatchingDialer reports when the port-forward connection is dead, which shows in
+// two ways.
+//
+// A stream cannot be opened. The far end acknowledges a new stream as soon as it arrives, before
+// any bytes reach the backend, so a failure says the connection is dead or blocked, and nothing
 // about how quiet or slow the backend is. client-go only logs it and keeps listening,
 // so without this a black-holed connection stays Running: every new connection waits
 // out the stream timeout and is dropped, and none of them gets a fresh tunnel.
+//
+// A local client that has stopped reading causes the same failure. All streams share the
+// connection and SPDY as implemented here has no flow control per stream, so the data nobody
+// reads blocks the acknowledgements too. Replacing the tunnel is still right: every connection on
+// it is stuck until that client reads again, and with a new tunnel the others can reconnect.
+//
+// client-go closes the connection, because the far end reported that the pod is gone or
+// refused the connection. client-go does that before it closes the local connection, and
+// ForwardPorts returns some time after. So the tunnel has to fail on the close, or a client
+// that comes back at once gets the same dying tunnel. Closing it after a stop is ignored.
+//
+// A backend that reset one forwarded connection is not such a case, see errorStream.
 type streamWatchingDialer struct {
 	httpstream.Dialer
-	onStreamError func(error)
+	onDead func(error)
 }
 
 func (d streamWatchingDialer) Dial(protocols ...string) (httpstream.Connection, string, error) {
@@ -245,18 +251,52 @@ func (d streamWatchingDialer) Dial(protocols ...string) (httpstream.Connection, 
 	if err != nil {
 		return nil, protocol, err
 	}
-	return streamWatchingConn{Connection: conn, onStreamError: d.onStreamError}, protocol, nil
+	return streamWatchingConn{Connection: conn, onDead: d.onDead}, protocol, nil
 }
 
 type streamWatchingConn struct {
 	httpstream.Connection
-	onStreamError func(error)
+	onDead func(error)
 }
 
 func (c streamWatchingConn) CreateStream(headers http.Header) (httpstream.Stream, error) {
 	stream, err := c.Connection.CreateStream(headers)
 	if err != nil {
-		c.onStreamError(err)
+		c.onDead(fmt.Errorf("port forward stream failed: %w", err))
+		return nil, err
 	}
-	return stream, err
+	if headers.Get(corev1.StreamType) == corev1.StreamTypeError {
+		return &errorStream{Stream: stream}, nil
+	}
+	return stream, nil
+}
+
+func (c streamWatchingConn) Close() error {
+	c.onDead(portforward.ErrLostConnectionToPod)
+	return c.Connection.Close()
+}
+
+// errorStream is where the far end reports how one forwarded connection failed. client-go closes
+// the whole port-forward on any message, so this hides the ones that say the backend reset the
+// connection: the pod is there, and the other connections are fine. If the reset came from a
+// dying pod, the next connection is refused, and that message ends the port-forward.
+type errorStream struct {
+	httpstream.Stream
+	message *bytes.Reader // set by the first Read
+}
+
+func (s *errorStream) Read(p []byte) (int, error) {
+	if s.message == nil {
+		message, err := io.ReadAll(s.Stream)
+		if err != nil {
+			return 0, err
+		}
+		// The container runtime puts the errno text last. Elsewhere in the message it can
+		// belong to something else, such as a failed connect.
+		if text := string(message); strings.HasSuffix(text, "connection reset by peer") || strings.HasSuffix(text, "broken pipe") {
+			message = nil
+		}
+		s.message = bytes.NewReader(message)
+	}
+	return s.message.Read(p)
 }

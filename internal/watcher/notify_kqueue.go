@@ -5,7 +5,6 @@ package watcher
 import (
 	"errors"
 	"fmt"
-	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,7 +17,6 @@ type kqueueNotifier struct {
 	kq   int
 	wake [2]int // a pipe, written to by close() to end the read loop
 
-	mu  sync.Mutex
 	fds map[string]int
 
 	ev   chan struct{}
@@ -70,8 +68,6 @@ func (n *kqueueNotifier) set(dirs []string, file string) error {
 		want[file] = true
 	}
 
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	for path, fd := range n.fds {
 		// A replaced file keeps its path, but the old descriptor still watches the old file
 		if !want[path] || !samePath(fd, path) {
@@ -153,12 +149,9 @@ func (n *kqueueNotifier) close() {
 }
 
 func (n *kqueueNotifier) closeFds() {
-	n.mu.Lock()
 	for _, fd := range n.fds {
 		_ = unix.Close(fd)
 	}
-	n.fds = nil
-	n.mu.Unlock()
 	_ = unix.Close(n.wake[0])
 	_ = unix.Close(n.wake[1])
 	_ = unix.Close(n.kq)

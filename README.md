@@ -57,7 +57,7 @@ tail -f $(brew --prefix)/var/log/autotunnel.log
 brew services stop autotunnel       # Stop the service
 brew services info autotunnel       # Show information about the service
 brew services restart autotunnel    # Restart the service
-brew services uninstall autotunnel  # Uninstall the service
+brew uninstall autotunnel           # Uninstall autotunnel
 brew services list                  # Check status
 ```
 
@@ -67,6 +67,9 @@ brew services list                  # Check status
 <summary><strong>Linux (systemd)</strong></summary>
 
 ```bash
+# Install the binary where the service file expects it
+install -D autotunnel ~/.local/bin/autotunnel
+
 # Copy the service file (included in release archives)
 mkdir -p ~/.config/systemd/user
 cp autotunnel.service ~/.config/systemd/user/
@@ -101,118 +104,31 @@ brew services start autotunnel #or just run `autotunnel` manually
 # Creates ~/.autotunnel.yaml with example configuration
 ```
 
-2. Edit `~/.autotunnel.yaml` with your services:
-
-3. It will auto-reload.
+2. Edit `~/.autotunnel.yaml` with your services, for example:
 
 ```yaml
 apiVersion: autotunnel/v1
 
-# Verbose logging (can also use --verbose flag with higher priority)
-# verbose: false
-
-# Auto-reload on file changes. Any changes need `brew services restart autotunnel` while it is false.
-auto_reload_config: true
-
-# Common paths (/usr/local/bin, /opt/homebrew/bin, etc.) are added automatically.
-# Add custom paths here if your credential plugin is in a non-standard location.
-# exec_path:
-#   - /custom/path/to/binaries
-
 http:
-   # Listen address - handles both HTTP and HTTPS (TLS passthrough) on same port
-   listen: "127.0.0.1:8989"
-
-   # Idle timeout before closing tunnels (Go duration format)
-   # After this duration with no open connections, the tunnel will be closed
-   idle_timeout: 60m
-
-   k8s:
-      # Path(s) to kubeconfig. Supports colon-separated paths like $KUBECONFIG.
-      # Defaults to ~/.kube/config. Run `echo $KUBECONFIG` to see your value.
-      # kubeconfig: ~/.kube/config:~/.kube/prod-config
-
-      # Dynamic routing: access any K8s service or pod without pre-configuring routes
-      # Off by default. Read the Security Note below before enabling it.
-      # Formats:
-      #   Service: {service}-{port}.svc.{namespace}.ns.{context}.cx.{dynamic_host}
-      #   Pod:     {pod}-{port}.pod.{namespace}.ns.{context}.cx.{dynamic_host}
-      # Examples:
-      #   http://nginx-80.svc.default.ns.my-cluster-context.cx.k8s.localhost:8989
-      #   https://argocd-server-443.svc.argocd.ns.my-cluster-context.cx.k8s.localhost:8989
-      #   http://nginx-2fxac-80.pod.default.ns.my-cluster-context.cx.k8s.localhost:8989
-      # dynamic_host: k8s.localhost
-      # dynamic_contexts: [docker-desktop, my-dev-cluster] # Optional. Default is any context.
-
-      routes:
-         # Static routes (take priority over dynamic routing)
-
-         # https://argocd.localhost:8989 (also supports http, http://argocd.localhost:8989)
-         argocd.localhost:
-           context: my-cluster-context # Kubernetes context name from kubeconfig
-           namespace: argocd           # Kubernetes namespace
-           service: argocd-server      # Kubernetes service name
-           port: 443                   # Service port (automatically resolves to container targetPort)
-           scheme: https               # Optional. Default is http.
-                                       # You can access remote https via local http too, not the other way around.
-
-# TCP tunneling for non-HTTP protocols (databases, caches, etc.)
-# For this section, we need an available and unique local port for each mapping.
-tcp:
-   k8s:
-      routes:
-         # # PostgreSQL: connect via localhost:5432
-         # 5432: # local port
-         #   context: my-cluster-context
-         #   namespace: databases
-         #   service: postgresql
-         #   port: 5432 # remote port
-
-      # Jump-host routes via kubectl exec + socat/nc
-      # Use this to connect to VPC-internal services (RDS, Cloud SQL, etc.)
-      # through a jump pod that has network access to those services.
-      # ! NEED socat or nc (netcat) installed in the jump pod.
-      jump:
-         # # AWS RDS via existing pod (discovered from service)
-         # 3306: # local port
-         #   context: my-cluster-context
-         #   namespace: default
-         #   via:
-         #     service: backend-api   # Use pod from this service
-         #   target:
-         #     host: mydb.rds.amazonaws.com
-         #     port: 3306
-
-         # # Redis via auto-created jump pod
-         # 6380: # local port
-         #   context: my-cluster-context
-         #   namespace: default
-         #   via:
-         #     pod: autotunnel-jump
-         #     create: # Optional, auto-create if there is no pod with socat/nc you can use
-         #       image: alpine/socat:latest
-         #       # command: ["sleep", "infinity"]  # Optional: custom idle command (default: ["sleep", "infinity"])
-         #   target:
-         #     host: my-redis.cache.amazonaws.com
-         #     port: 6379
+  listen: "127.0.0.1:8989"
+  idle_timeout: 60m # Tunnels close after this long with no open connections
+  k8s:
+    routes:
+      argocd.localhost:
+        context: my-cluster-context # Kubernetes context name from kubeconfig
+        namespace: argocd
+        service: argocd-server
+        port: 443
+        scheme: https               # The target speaks HTTPS. Default is http
 ```
 
-3. Run autotunnel:
+autotunnel reloads the file when you save it. The generated file has commented examples of every option, including TCP and jump routes. See also [Configuration](#configuration).
+
+3. Access your services:
 
 ```bash
-autotunnel
-```
-
-4. Access your services:
-
-```bash
-# HTTP/HTTPS routes
 curl -k https://argocd.localhost:8989/
-curl http://grafana.localhost:8989/
-
-# TCP routes (if configured)
-psql -h localhost -p 5432 -U postgres
-redis-cli -p 6379
+curl http://argocd.localhost:8989/
 ```
 
 ## How It Works (k8s example)
@@ -238,6 +154,10 @@ flowchart LR
 5. It reverse-proxies the request through the tunnel
 6. After an idle timeout with no open connections, it closes the tunnel
 
+The first TCP connection on a `tcp` route after its pod restarts can be dropped; reconnecting gets a new tunnel.
+
+All connections on a route share one port-forward, so a client that pauses or slowly reads a large transfer holds up the others. Once a new connection has waited about 30s, the tunnel is replaced, which cuts every connection open on it. For bulk or streaming transfers, add a second route (another hostname or local port) to the same service, which gets its own port-forward. Jump routes are not affected.
+
 ## Configuration
 
 Configuration file location: `~/.autotunnel.yaml` (or specify with `--config`)
@@ -247,7 +167,7 @@ apiVersion: autotunnel/v1
 
 # verbose: true  # Enable verbose logging (or use --verbose flag)
 
-# Auto-reload on file changes (disable requires: brew services restart autotunnel)
+# Auto-reload on file changes. Any changes need `brew services restart autotunnel` while it is false.
 auto_reload_config: true
 
 # Additional paths for exec credential plugins (e.g., aws-iam-authenticator, gcloud)
@@ -264,7 +184,7 @@ http:
 
   k8s:
     # Path(s) to kubeconfig. Supports colon-separated paths like $KUBECONFIG.
-    # Defaults to ~/.kube/config. Run `echo $KUBECONFIG` to see your value.
+    # Defaults to $KUBECONFIG if set (a service usually does not see it), then ~/.kube/config.
     # kubeconfig: ~/.kube/config:~/.kube/prod-config
 
     routes:
@@ -273,8 +193,8 @@ http:
         context: microk8s           # Kubernetes context from kubeconfig
         namespace: argocd           # Kubernetes namespace
         service: argocd-server      # Kubernetes service name
-        port: 443                   # Service port
-        scheme: https               # Sets X-Forwarded-Proto header
+        port: 443                   # Service port (resolves to the container targetPort)
+        scheme: https               # The target speaks HTTPS. Also sent as X-Forwarded-Proto
 
       grafana.localhost:
         context: microk8s
@@ -354,7 +274,7 @@ tcp:
 
 ### HTTP Route Options
 
-Each route requires either `service` or `pod` (mutually exclusive):
+Route hostnames are case-insensitive. Each route requires either `service` or `pod` (mutually exclusive):
 
 | Field       | Description                                                 |
 | ----------- | ----------------------------------------------------------- |
@@ -363,7 +283,9 @@ Each route requires either `service` or `pod` (mutually exclusive):
 | `service`   | Service name (autotunnel discovers a ready pod)             |
 | `pod`       | Pod name (direct targeting, no discovery)                   |
 | `port`      | Service or pod port                                         |
-| `scheme`    | `http` (default) or `https` - sets X-Forwarded-Proto header |
+| `scheme`    | `http` (default) or `https` - protocol the target speaks, used for `http://` requests and sent as X-Forwarded-Proto |
+
+With `scheme: https`, the route works through both `http://` and `https://`. `https://` is passed through as is, so it does not work for a target that speaks plain HTTP.
 
 ### Dynamic Routing Options
 
@@ -371,14 +293,25 @@ Set under `http.k8s`. Dynamic routing stays off until `dynamic_host` is set; rea
 
 | Field              | Description                                                                                           |
 | ------------------ | ----------------------------------------------------------------------------------------------------- |
-| `dynamic_host`     | Hostname suffix that turns on dynamic routing, e.g. `k8s.localhost`                                   |
+| `dynamic_host`     | Hostname suffix that turns on dynamic routing, e.g. `k8s.localhost`. Case-insensitive                 |
 | `dynamic_contexts` | Optional list of kubeconfig contexts dynamic routing may use, matched exactly. Empty means any context |
+
+Hostname formats:
+
+```
+Service: {service}-{port}.svc.{namespace}.ns.{context}.cx.{dynamic_host}
+Pod:     {pod}-{port}.pod.{namespace}.ns.{context}.cx.{dynamic_host}
+```
+
+For example, `https://argocd-server-443.svc.argocd.ns.my-cluster-context.cx.k8s.localhost:8989`. Static routes take priority over dynamic routing.
 
 A dynamic hostname must use valid Kubernetes names in lowercase and a plain port number: `nginx-080` is not an alias for `nginx-80`.
 
+An `http://` request to a dynamic hostname always reaches the target over plain HTTP. For a target that speaks HTTPS, use `https://`, or a static route with `scheme: https`.
+
 ### TCP Route Options
 
-Direct port-forward to K8s services/pods. Each route requires either `service` or `pod`:
+Direct port-forward to K8s services/pods. TCP and jump routes listen on `127.0.0.1` and, if it is available, `[::1]`. Each route requires either `service` or `pod`:
 
 | Field       | Description                               |
 | ----------- | ----------------------------------------- |
@@ -406,16 +339,17 @@ Connect to VPC-internal services through a jump pod. Requires `socat` or `nc` in
 | `via.pod`            | Direct jump pod name (mutually exclusive with `via.service`)            |
 | `via.container`      | Container name (optional, for multi-container pods)                     |
 | `via.create.image`   | Image for auto-creating jump pod (requires `via.pod`)                   |
+| `via.create.command` | Idle command of the pod (default: `["sleep", "infinity"]`)              |
 | `via.create.timeout` | Pod readiness timeout (default: 60s)                                    |
 | `target.host`        | Target hostname or IP (e.g., RDS endpoint)                              |
 | `target.port`        | Target port                                                             |
 | `method`             | `socat` (default) - forwarding method in jump pod (nc is auto-fallback) |
 
-`nc` is used only when `socat` is not installed. If `socat` fails, the connection ends. After a client half-closes, the response can still arrive; the connection ends after 30s without traffic.
+`nc` is used only when `socat` is not installed. If `socat` fails, the connection ends. After one side closes its sending direction, the other can keep sending; the connection ends after 30s without traffic.
 
 With `via.create`, connections wait for the pod to be ready, up to `via.create.timeout`. A pod that autotunnel created is replaced once it has failed, finished or been deleted. A failed or finished pod that it did not create is left alone and the connection fails with an error.
 
-Auto-created pods have labels `app.kubernetes.io/managed-by: autotunnel`. Clean up with:
+Auto-created pods mount no service account token, cannot gain privileges and use the `RuntimeDefault` seccomp profile. They have labels `app.kubernetes.io/managed-by: autotunnel`. Clean up with:
 ```bash
 kubectl delete pod -l app.kubernetes.io/managed-by=autotunnel
 ```
@@ -459,9 +393,11 @@ For custom hostnames, add entries to `/etc/hosts`:
 
 ## Security Note
 
-**autotunnel has no authentication.** Any process on your machine and any web page in your browser that can reach the listen port acts with your kubeconfig credentials. RBAC does not limit this, because your RBAC access is exactly what is being lent out. Keep `http.listen` on a loopback address, and use caution with contexts that reach production.
+**autotunnel has no authentication.** Any process on your machine and any web page in your browser that can reach the listen port acts with your kubeconfig credentials. RBAC does not limit this, because your RBAC access is exactly what is being lent out. Keep `http.listen` on a loopback address (autotunnel logs a warning when it is not), and use caution with contexts that reach production. `http.listen` binds exactly the address you give, so on a machine shared with other users, someone else can listen on `[::1]` on that port, which clients may try first for `*.localhost`.
 
 **Static routes** reach only what you listed, and you configured them deliberately. They get none of the checks below: a page can send them requests, the same exposure as a port opened by `kubectl port-forward`.
+
+**TCP and jump ports** pass raw bytes to the target with no checks, like a `kubectl port-forward` that is always on. Map HTTP services under `http.k8s.routes` instead, where the `Host` header must match a route, which also stops DNS rebinding.
 
 **Dynamic routing** is more exposed, because the hostname picks the context, namespace and target, so everything your credentials can reach is in play. It is off until you opt in, and limiting it to contexts you accept this for is recommended:
 
@@ -482,6 +418,7 @@ These checks do not cover everything:
 
 * **Local processes.** curl and scripts send neither header and pass. Only `dynamic_contexts`, or leaving dynamic routing off, limits them.
 * **Links and redirects.** Another page can still navigate your browser to a dynamic hostname with GET. That opens a tunnel and runs whatever the backend does on that GET.
+* **The tunnel's own port.** While a tunnel is open, it also listens on a random loopback port. Requests sent straight to that port skip these checks, the same exposure as `kubectl port-forward`.
 * **HTTPS.** TLS passthrough never sees the request or response, so only `dynamic_contexts` applies.
 * **Other hostnames.** Browsers send `Sec-Fetch-*` only to HTTPS and localhost-style hosts. With a `dynamic_host` such as `lvh.me` over plain HTTP, only the `Origin` check runs, and a cross-site GET such as an image does not carry `Origin`.
 * **Cookies set from script.** All dynamic hostnames share one site, so a page on one can still set cookies for the others with `document.cookie`. Static routes on separate `*.localhost` names do not share a site.

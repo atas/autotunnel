@@ -11,12 +11,6 @@ func (t *Tunnel) LocalPort() int {
 	return t.localPort
 }
 
-func (t *Tunnel) Touch() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.lastAccess = time.Now()
-}
-
 // Acquire records a connection using this tunnel. Idle cleanup leaves the tunnel
 // alone until every connection has called Release.
 func (t *Tunnel) Acquire() {
@@ -45,21 +39,11 @@ func (t *Tunnel) IdleDuration() time.Duration {
 	return time.Since(t.lastAccess)
 }
 
-func (t *Tunnel) Hostname() string {
-	return t.hostname
-}
-
 func (t *Tunnel) Scheme() string {
 	if t.config.Scheme == "" {
 		return "http"
 	}
 	return t.config.Scheme
-}
-
-func (t *Tunnel) LastError() error {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.lastError
 }
 
 func (t *Tunnel) MarkFailed(err error) {

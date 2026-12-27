@@ -6,12 +6,14 @@ import (
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
 	"github.com/atas/autotunnel/internal/k8sutil"
+	"github.com/atas/autotunnel/internal/netutil"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -28,23 +30,25 @@ import (
 // that wait. socat gets the same value as its -t.
 const jumpCloseGrace = 30 * time.Second
 
-// jumpPodPollInterval is how often a pod being deleted is checked for removal.
+// jumpPodPollInterval is how often a jump pod that is not ready yet is checked.
 const jumpPodPollInterval = 1 * time.Second
+
+// maxStderrLog is how much of a connection's stderr is logged. The jump container writes it, so
+// without a limit it could fill the disk.
+const maxStderrLog = 16 * 1024
 
 // JumpHandler forwards TCP via kubectl exec + socat into a pod.
 // Used for reaching VPC-internal services like RDS through a jump pod.
 type JumpHandler struct {
 	route      config.JumpRouteConfig
-	kubeconfig []string
 	clientset  kubernetes.Interface
 	restConfig *rest.Config
 	verbose    bool
 }
 
-func NewJumpHandler(route config.JumpRouteConfig, kubeconfig []string, clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) *JumpHandler {
+func NewJumpHandler(route config.JumpRouteConfig, clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) *JumpHandler {
 	return &JumpHandler{
 		route:      route,
-		kubeconfig: kubeconfig,
 		clientset:  clientset,
 		restConfig: restConfig,
 		verbose:    verbose,
@@ -53,25 +57,10 @@ func NewJumpHandler(route config.JumpRouteConfig, kubeconfig []string, clientset
 
 // HandleConnection forwards a TCP connection through the jump pod using exec + socat/nc
 func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, localPort int) error {
-	// Check for required restConfig
-	if h.restConfig == nil {
-		return fmt.Errorf("restConfig is nil, cannot create SPDY executor")
-	}
-
 	// Discover the jump pod
-	podName, containerName, err := h.discoverJumpPod(ctx)
+	podName, err := h.discoverJumpPod(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to discover jump pod: %w", err)
-	}
-
-	if h.verbose {
-		if h.route.Via.Service != "" {
-			log.Printf("[jump:%d] Connecting via service %s (pod %s/%s) to %s:%d",
-				localPort, h.route.Via.Service, h.route.Namespace, podName, h.route.Target.Host, h.route.Target.Port)
-		} else {
-			log.Printf("[jump:%d] Connecting via pod %s/%s to %s:%d",
-				localPort, h.route.Namespace, podName, h.route.Target.Host, h.route.Target.Port)
-		}
 	}
 
 	cmd, err := h.buildForwardCommand()
@@ -86,14 +75,12 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 		SubResource("exec")
 
 	execOpts := &corev1.PodExecOptions{
-		Command: []string{"sh", "-c", cmd},
-		Stdin:   true,
-		Stdout:  true,
-		Stderr:  true,
-		TTY:     false,
-	}
-	if containerName != "" {
-		execOpts.Container = containerName
+		Container: h.route.Via.Container,
+		Command:   []string{"sh", "-c", cmd},
+		Stdin:     true,
+		Stdout:    true,
+		Stderr:    true,
+		TTY:       false,
 	}
 
 	req.VersionedParams(execOpts, scheme.ParameterCodec)
@@ -102,29 +89,6 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 	if err != nil {
 		return fmt.Errorf("failed to create executor: %w", err)
 	}
-
-	stderrReader, stderrWriter := io.Pipe()
-	defer stderrWriter.Close() // ensures cleanup even on panic
-
-	go func() {
-		defer stderrReader.Close()
-		buf := make([]byte, 4096)
-		for {
-			n, err := stderrReader.Read(buf)
-			if n > 0 {
-				stderrMsg := strings.TrimSpace(string(buf[:n]))
-				// Log connection errors non-verbose (these are important)
-				if isConnectionError(stderrMsg) {
-					log.Printf("[jump:%d] Connection error: %s", localPort, stderrMsg)
-				} else if h.verbose {
-					log.Printf("[jump:%d] stderr: %s", localPort, stderrMsg)
-				}
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
 
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -138,15 +102,12 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 	err = exec.StreamWithContext(execCtx, remotecommand.StreamOptions{
 		Stdin:  connWrapper,
 		Stdout: connWrapper,
-		Stderr: stderrWriter,
+		Stderr: &stderrLogger{port: localPort, budget: maxStderrLog},
 	})
 
-	if err != nil {
-		// context cancellation is normal shutdown, not an error
-		if execCtx.Err() == nil {
-			log.Printf("[jump:%d] Stream failed: %v", localPort, err)
-			return fmt.Errorf("exec stream failed: %w", err)
-		}
+	// context cancellation is normal shutdown, not an error
+	if err != nil && execCtx.Err() == nil {
+		return fmt.Errorf("exec stream failed: %w", err)
 	}
 
 	log.Printf("[jump:%d] Connection closed", localPort)
@@ -154,11 +115,31 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 	return nil
 }
 
+// stderrLogger logs the stderr of a jump connection until its budget is used up, and then drops it.
+// It does not depend on verbose, because stderr is what names the cause of a failed connection.
+// Write never fails, as that would end the copy that keeps the stream draining.
+type stderrLogger struct {
+	port   int
+	budget int // bytes left to log
+}
+
+func (l *stderrLogger) Write(p []byte) (int, error) {
+	if l.budget <= 0 {
+		return len(p), nil
+	}
+	msg := strings.TrimSpace(string(p))
+	line := fmt.Sprintf("[jump:%d] stderr: %q", l.port, msg[:min(len(msg), l.budget)])
+	log.Print(line)
+	if l.budget -= len(line); l.budget <= 0 {
+		log.Printf("[jump:%d] further stderr not logged", l.port)
+	}
+	return len(p), nil
+}
+
 type connReadWriter struct {
 	conn     net.Conn
 	ctx      context.Context
 	cancel   context.CancelFunc
-	once     sync.Once
 	graceDur time.Duration
 
 	mu    sync.Mutex
@@ -177,7 +158,9 @@ func (c *connReadWriter) Read(p []byte) (int, error) {
 		// client-go closes the remote stdin on EOF. The response can still come.
 		c.startGrace()
 	} else if err != nil {
-		c.once.Do(c.cancel)
+		c.cancel()
+	} else {
+		c.extendGrace()
 	}
 	return n, err
 }
@@ -185,14 +168,10 @@ func (c *connReadWriter) Read(p []byte) (int, error) {
 func (c *connReadWriter) Write(p []byte) (int, error) {
 	n, err := c.conn.Write(p)
 	if err != nil {
-		c.once.Do(c.cancel)
+		c.cancel()
 		return n, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.grace != nil {
-		c.grace.Reset(c.graceDur)
-	}
+	c.extendGrace()
 	return n, nil
 }
 
@@ -202,9 +181,7 @@ func (c *connReadWriter) Write(p []byte) (int, error) {
 func (c *connReadWriter) ReadFrom(r io.Reader) (int64, error) {
 	n, err := io.Copy(struct{ io.Writer }{c}, r)
 	if err == nil {
-		if tc, ok := c.conn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
+		netutil.CloseWrite(c.conn)
 		c.startGrace()
 	}
 	return n, err
@@ -218,30 +195,35 @@ func (c *connReadWriter) startGrace() {
 	}
 }
 
-func (h *JumpHandler) discoverJumpPod(ctx context.Context) (podName string, containerName string, err error) {
-	containerName = h.route.Via.Container
+// extendGrace restarts the grace period, if there is one, because data has moved.
+func (c *connReadWriter) extendGrace() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.grace != nil {
+		c.grace.Reset(c.graceDur)
+	}
+}
 
+func (h *JumpHandler) discoverJumpPod(ctx context.Context) (string, error) {
 	if h.route.Via.Pod != "" {
 		// Ensure pod exists (create if configured and doesn't exist)
 		if err := h.ensureJumpPodExists(ctx); err != nil {
-			return "", "", err
+			return "", err
 		}
-		return h.route.Via.Pod, containerName, nil
+		return h.route.Via.Pod, nil
 	}
 
-	svc, err := h.clientset.CoreV1().Services(h.route.Namespace).Get(
-		ctx, h.route.Via.Service, metav1.GetOptions{},
-	)
+	svc, err := k8sutil.GetService(ctx, h.clientset, h.route.Namespace, h.route.Via.Service)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to get service %s: %w", h.route.Via.Service, err)
+		return "", fmt.Errorf("failed to get service %s: %w", h.route.Via.Service, err)
 	}
 
-	pod, err := k8sutil.FindReadyPod(ctx, h.clientset, h.route.Namespace, svc.Spec.Selector, h.route.Via.Service)
+	pod, err := k8sutil.FindReadyPod(ctx, h.clientset, svc)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 
-	return pod.Name, containerName, nil
+	return pod.Name, nil
 }
 
 func (h *JumpHandler) buildForwardCommand() (string, error) {
@@ -253,12 +235,6 @@ func (h *JumpHandler) buildForwardCommand() (string, error) {
 		return "", fmt.Errorf("invalid target host %q: must be valid hostname or IP", host)
 	}
 
-	// Wrap IPv6 addresses in brackets for proper socat/nc syntax
-	// e.g., 2001:db8::1 becomes [2001:db8::1] to avoid ambiguity with port separator
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-		host = "[" + host + "]"
-	}
-
 	// prefer socat (handles binary better), use nc only if socat is not installed.
 	// Deciding up front means a failed socat ends the session instead of nc silently
 	// opening a new connection to the target, and exec leaves no shell in between.
@@ -266,7 +242,8 @@ func (h *JumpHandler) buildForwardCommand() (string, error) {
 	// keeps it open for all of -t. See connReadWriter.ReadFrom.
 	// stderr is captured for error logging (connection refused, etc.)
 	graceSeconds := int(jumpCloseGrace / time.Second)
-	socatTarget := fmt.Sprintf("TCP:%s:%d", host, port)
+	// Only socat needs brackets around an IPv6 address. nc takes the port separately and rejects them.
+	socatTarget := "TCP:" + net.JoinHostPort(host, strconv.Itoa(port))
 	return fmt.Sprintf("if command -v socat >/dev/null 2>&1; then exec socat -t %d 'STDIN!!STDOUT,shut-close' %s; else exec nc %s %d; fi",
 		graceSeconds, shellQuote(socatTarget), shellQuote(host), port), nil
 }
@@ -297,12 +274,7 @@ func (h *JumpHandler) ensureJumpPodExists(ctx context.Context) error {
 	}
 	deadline := time.Now().Add(timeout)
 
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return fmt.Errorf("jump pod %s/%s not ready after %s", namespace, podName, timeout)
-		}
-
+	for first := true; ; first = false {
 		pod, err := pods.Get(ctx, podName, metav1.GetOptions{})
 		switch {
 		case errors.IsNotFound(err):
@@ -313,14 +285,16 @@ func (h *JumpHandler) ensureJumpPodExists(ctx context.Context) error {
 			}
 
 		case err != nil:
-			return fmt.Errorf("failed to check if pod exists: %w", err)
+			if first {
+				return fmt.Errorf("failed to check if pod exists: %w", err)
+			}
+			// It worked before, so this is likely to pass while the pod starts
+			if h.verbose {
+				log.Printf("[jump] Failed to check jump pod %s/%s: %v", namespace, podName, err)
+			}
 
 		case pod.DeletionTimestamp != nil:
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(jumpPodPollInterval):
-			}
+			// It can still report ready. Wait until it is gone.
 
 		case pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded:
 			// The name came from the user's config, so it may be someone else's pod
@@ -333,18 +307,17 @@ func (h *JumpHandler) ensureJumpPodExists(ctx context.Context) error {
 				return fmt.Errorf("failed to delete dead jump pod: %w", err)
 			}
 
-		default:
-			err := k8sutil.WaitForPodReady(ctx, h.clientset, namespace, podName, remaining)
-			if err == nil {
-				return nil
-			}
-			if ctx.Err() != nil {
-				return fmt.Errorf("jump pod not ready: %w", err)
-			}
-			// It timed out, or the pod failed or went away meanwhile: check again.
-			if h.verbose {
-				log.Printf("[jump] Jump pod %s/%s: %v", namespace, podName, err)
-			}
+		case k8sutil.IsPodReady(pod):
+			return nil
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("jump pod %s/%s not ready after %s", namespace, podName, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(jumpPodPollInterval):
 		}
 	}
 }
@@ -366,11 +339,18 @@ func (h *JumpHandler) buildJumpPodSpec() *corev1.Pod {
 			},
 		},
 		Spec: corev1.PodSpec{
+			// Nothing in the pod calls the API. The user stays as the image has it, because a
+			// custom command may need root to install socat.
+			AutomountServiceAccountToken: new(false),
 			Containers: []corev1.Container{
 				{
 					Name:    "jump",
 					Image:   h.route.Via.Create.Image,
 					Command: command,
+					SecurityContext: &corev1.SecurityContext{
+						AllowPrivilegeEscalation: new(false),
+						SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+					},
 					Resources: corev1.ResourceRequirements{
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("10m"),
@@ -386,26 +366,4 @@ func (h *JumpHandler) buildJumpPodSpec() *corev1.Pod {
 			RestartPolicy: corev1.RestartPolicyAlways,
 		},
 	}
-}
-
-// isConnectionError checks if stderr output indicates a connection error
-func isConnectionError(msg string) bool {
-	msg = strings.ToLower(msg)
-	errorPatterns := []string{
-		"connection refused",
-		"connection timed out",
-		"no route to host",
-		"network is unreachable",
-		"host is unreachable",
-		"name or service not known",
-		"temporary failure in name resolution",
-		"connection reset",
-		"broken pipe",
-	}
-	for _, pattern := range errorPatterns {
-		if strings.Contains(msg, pattern) {
-			return true
-		}
-	}
-	return false
 }
