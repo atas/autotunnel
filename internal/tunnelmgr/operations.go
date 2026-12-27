@@ -29,7 +29,7 @@ func (m *Manager) GetOrCreateTunnel(hostname string) (TunnelHandle, error) {
 			}
 			routeConfig = *parsed
 			log.Printf("[dynamic] Resolved %s -> %s/%s:%d (context: %s)",
-				hostname, routeConfig.Namespace, routeConfig.TargetName(), routeConfig.Port, routeConfig.Context)
+				hostname, routeConfig.Namespace, routeConfig.TargetDisplay(), routeConfig.Port, routeConfig.Context)
 		}
 
 		clientset, restConfig, err := m.clientFactory.GetClientForContext(m.config.HTTP.K8s.ResolvedKubeconfigs, routeConfig.Context)
@@ -90,6 +90,6 @@ func (m *Manager) cleanupIdleTunnels() {
 	m.tcpTunnels.closeIdle(tcpIdleTimeout, func(port int, tun TunnelHandle) {
 		target := m.config.TCP.K8s.Routes[port]
 		log.Printf("Tunnel stopped: tcp://localhost:%d -> %s/%s (idle for %v)",
-			port, target.Namespace, target.TargetName(), tun.IdleDuration().Round(time.Second))
+			port, target.Namespace, target.TargetDisplay(), tun.IdleDuration().Round(time.Second))
 	})
 }

@@ -25,15 +25,7 @@ type K8sRouteConfig struct {
 	Scheme    string `yaml:"scheme"` // "http" (default) or "https" - protocol the target speaks, also sent as X-Forwarded-Proto
 }
 
-// TargetName returns a display name for the target (pod or service)
-func (r K8sRouteConfig) TargetName() string {
-	if r.Pod != "" {
-		return r.Pod
-	}
-	return r.Service
-}
-
-// TargetDisplay returns a formatted target string like "pod/name:port" or "svc/name:port"
+// TargetDisplay returns the service name, or pod/<name>
 func (r K8sRouteConfig) TargetDisplay() string {
 	if r.Pod != "" {
 		return "pod/" + r.Pod
@@ -62,15 +54,7 @@ type TCPRouteConfig struct {
 	Port      int    `yaml:"port"`    // Target port on the service/pod
 }
 
-// TargetName returns a display name for the target (service preferred over pod)
-func (r TCPRouteConfig) TargetName() string {
-	if r.Service != "" {
-		return r.Service
-	}
-	return r.Pod
-}
-
-// TargetDisplay returns a formatted target string like "pod/name" or "svc/name"
+// TargetDisplay returns the service name, or pod/<name>
 func (r TCPRouteConfig) TargetDisplay() string {
 	if r.Pod != "" {
 		return "pod/" + r.Pod

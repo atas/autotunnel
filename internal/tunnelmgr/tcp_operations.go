@@ -20,7 +20,7 @@ func (m *Manager) GetOrCreateTCPTunnel(localPort int) (TunnelHandle, error) {
 
 		if m.config.Verbose {
 			log.Printf("[tcp] Creating tunnel for port %d -> %s/%s:%d",
-				localPort, routeConfig.Namespace, routeConfig.TargetName(), routeConfig.Port)
+				localPort, routeConfig.Namespace, routeConfig.TargetDisplay(), routeConfig.Port)
 		}
 
 		return m.tunnelFactory(
