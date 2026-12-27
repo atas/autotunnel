@@ -206,8 +206,6 @@ func TestTunnel_StateTransitions(t *testing.T) {
 			initial: StateStopped,
 			action: func(tun *Tunnel) {
 				tun.MarkFailed(&testError{msg: "late failure"})
-				tun.setFailed(&testError{msg: "late failure"})
-				tun.cancelStart()
 			},
 			expected:    StateStopped,
 			description: "Nothing brings a stopped tunnel back",

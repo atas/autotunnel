@@ -228,21 +228,3 @@ func TestDiscoverTargetPod_NoPodsForService(t *testing.T) {
 		t.Fatal("discoverTargetPod() expected error for no pods, got nil")
 	}
 }
-
-// ============================================================================
-// setFailed tests
-// ============================================================================
-
-func TestSetFailed(t *testing.T) {
-	tunnel := &Tunnel{state: StateStarting}
-	testErr := &testError{msg: "connection failed"}
-
-	tunnel.setFailed(testErr)
-
-	if tunnel.state != StateFailed {
-		t.Errorf("state = %v, want %v", tunnel.state, StateFailed)
-	}
-	if tunnel.lastError != testErr {
-		t.Errorf("lastError = %v, want %v", tunnel.lastError, testErr)
-	}
-}

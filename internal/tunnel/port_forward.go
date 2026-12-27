@@ -16,14 +16,33 @@ import (
 	"k8s.io/client-go/transport/spdy"
 )
 
+// startPortForward leaves the Starting state whatever happens: Running on success, and
+// otherwise here, so that the steps in openPortForward only have to return their errors.
 func (t *Tunnel) startPortForward(ctx context.Context) error {
+	err := t.openPortForward(ctx)
+	if err == nil {
+		return nil
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state != StateStarting {
+		return err // MarkFailed or Stop got in, and stays
+	}
+	t.closeStopChan()
+	if ctx.Err() != nil {
+		// The caller gave up. Back to Idle, so that another caller waiting for it can start it.
+		t.state = StateIdle
+		return ctx.Err()
+	}
+	t.lastError = err
+	t.state = StateFailed
+	return err
+}
+
+func (t *Tunnel) openPortForward(ctx context.Context) error {
 	podName, targetPort, err := t.discoverTargetPod(ctx)
 	if err != nil {
-		if ctx.Err() != nil {
-			t.cancelStart()
-			return ctx.Err()
-		}
-		t.setFailed(err)
 		return err
 	}
 
@@ -88,7 +107,6 @@ func (t *Tunnel) createPortForwarder(podName string, targetPort int, stopChan, r
 
 	transport, upgrader, err := spdy.RoundTripperFor(t.restConfig)
 	if err != nil {
-		t.setFailed(err)
 		return nil, nil, fmt.Errorf("failed to create round tripper: %w", err)
 	}
 
@@ -120,7 +138,6 @@ func (t *Tunnel) createPortForwarder(podName string, targetPort int, stopChan, r
 
 	fw, err := portforward.New(dialer, ports, stopChan, readyChan, out, errOut)
 	if err != nil {
-		t.setFailed(err)
 		return nil, nil, fmt.Errorf("failed to create port forwarder: %w", err)
 	}
 
@@ -142,31 +159,24 @@ func (t *Tunnel) waitForReady(ctx context.Context, fw *portforward.PortForwarder
 		if err == nil {
 			err = errors.New("port forward stopped before it was ready")
 		}
-		t.setFailed(err)
 		return fmt.Errorf("port forward failed: %w", err)
 
 	case <-ctx.Done():
-		t.cancelStart()
 		return ctx.Err()
 
 	case <-time.After(PortForwardReadyTimeout):
-		err := fmt.Errorf("timeout waiting for port forward to be ready")
-		t.setFailed(err)
-		return err
+		return errors.New("timeout waiting for port forward to be ready")
 	}
 }
 
 func (t *Tunnel) handleReady(fw *portforward.PortForwarder, errChan chan error, stopChan chan struct{}) error {
 	forwardedPorts, err := fw.GetPorts()
 	if err != nil {
-		t.setFailed(err)
 		return fmt.Errorf("failed to get forwarded ports: %w", err)
 	}
 
 	if len(forwardedPorts) == 0 {
-		err := fmt.Errorf("no ports were forwarded")
-		t.setFailed(err)
-		return err
+		return errors.New("no ports were forwarded")
 	}
 
 	t.mu.Lock()
@@ -205,30 +215,6 @@ func (t *Tunnel) failForward(stopChan chan struct{}, err error) {
 		return
 	}
 	log.Printf("[%s] Port forward error: %v", t.hostname, err)
-	t.lastError = err
-	t.state = StateFailed
-	t.closeStopChan()
-}
-
-// cancelStart ends a start whose caller gave up. The tunnel goes back to Idle, so that
-// another caller waiting for it can start it.
-func (t *Tunnel) cancelStart() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.state != StateStarting {
-		return // MarkFailed or Stop got in, and stays
-	}
-	t.state = StateIdle
-	t.closeStopChan()
-}
-
-// setFailed ends a start that failed.
-func (t *Tunnel) setFailed(err error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.state != StateStarting {
-		return // MarkFailed or Stop got in, and stays
-	}
 	t.lastError = err
 	t.state = StateFailed
 	t.closeStopChan()
