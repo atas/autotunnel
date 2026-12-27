@@ -114,7 +114,7 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 	err = exec.StreamWithContext(execCtx, remotecommand.StreamOptions{
 		Stdin:  connWrapper,
 		Stdout: connWrapper,
-		Stderr: &stderrLogger{port: localPort, verbose: h.verbose, budget: maxStderrLog},
+		Stderr: &stderrLogger{port: localPort, budget: maxStderrLog},
 	})
 
 	// context cancellation is normal shutdown, not an error
@@ -128,11 +128,11 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 }
 
 // stderrLogger logs the stderr of a jump connection until its budget is used up, and then drops it.
+// It does not depend on verbose, because stderr is what names the cause of a failed connection.
 // Write never fails, as that would end the copy that keeps the stream draining.
 type stderrLogger struct {
-	port    int
-	verbose bool
-	budget  int // bytes left to log
+	port   int
+	budget int // bytes left to log
 }
 
 func (l *stderrLogger) Write(p []byte) (int, error) {
@@ -140,13 +140,7 @@ func (l *stderrLogger) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	msg := strings.TrimSpace(string(p))
-	kind := "stderr"
-	if isConnectionError(msg) {
-		kind = "Connection error" // important, so logged without verbose too
-	} else if !l.verbose {
-		return len(p), nil
-	}
-	line := fmt.Sprintf("[jump:%d] %s: %q", l.port, kind, msg[:min(len(msg), l.budget)])
+	line := fmt.Sprintf("[jump:%d] stderr: %q", l.port, msg[:min(len(msg), l.budget)])
 	log.Print(line)
 	if l.budget -= len(line); l.budget <= 0 {
 		log.Printf("[jump:%d] further stderr not logged", l.port)
@@ -386,26 +380,4 @@ func (h *JumpHandler) buildJumpPodSpec() *corev1.Pod {
 			RestartPolicy: corev1.RestartPolicyAlways,
 		},
 	}
-}
-
-// isConnectionError checks if stderr output indicates a connection error
-func isConnectionError(msg string) bool {
-	msg = strings.ToLower(msg)
-	errorPatterns := []string{
-		"connection refused",
-		"connection timed out",
-		"no route to host",
-		"network is unreachable",
-		"host is unreachable",
-		"name or service not known",
-		"temporary failure in name resolution",
-		"connection reset",
-		"broken pipe",
-	}
-	for _, pattern := range errorPatterns {
-		if strings.Contains(msg, pattern) {
-			return true
-		}
-	}
-	return false
 }

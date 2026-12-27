@@ -209,41 +209,6 @@ func TestJumpHandler_buildForwardCommand(t *testing.T) {
 	}
 }
 
-func TestIsConnectionError(t *testing.T) {
-	tests := []struct {
-		msg      string
-		expected bool
-	}{
-		// Should match
-		{"Connection refused", true},
-		{"connection refused", true},
-		{"ECONNREFUSED: Connection refused", true},
-		{"Connection timed out", true},
-		{"No route to host", true},
-		{"Network is unreachable", true},
-		{"Host is unreachable", true},
-		{"Name or service not known", true},
-		{"Temporary failure in name resolution", true},
-		{"Connection reset by peer", true},
-		{"Broken pipe", true},
-
-		// Should not match
-		{"Connected successfully", false},
-		{"Data transferred", false},
-		{"", false},
-		{"socat version 1.7.4", false},
-		{"Normal stderr output", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.msg, func(t *testing.T) {
-			if got := isConnectionError(tt.msg); got != tt.expected {
-				t.Errorf("isConnectionError(%q) = %v, want %v", tt.msg, got, tt.expected)
-			}
-		})
-	}
-}
-
 func TestConnReadWriter_Read(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
@@ -1121,10 +1086,11 @@ func (l logLines) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// The pod writes stderr, so it must not be able to add log lines or send escape sequences.
+// stderr names the cause of a failure, so it is logged without verbose. The pod writes it, so it
+// must not be able to add log lines or send escape sequences.
 func TestJumpHandler_HandleConnection_QuotesStderr(t *testing.T) {
 	handler := fakeExecHandler(t, func(stdin io.Reader, _, stderr io.WriteCloser) {
-		_, _ = io.WriteString(stderr, "Connection refused\n\x1b[2Jfake line\n")
+		_, _ = io.WriteString(stderr, "Name does not resolve\n\x1b[2Jfake line\n")
 		_, _ = io.Copy(io.Discard, stdin)
 	})
 	client, server := tcpConnPair(t)
@@ -1140,7 +1106,7 @@ func TestJumpHandler_HandleConnection_QuotesStderr(t *testing.T) {
 	for logged := false; !logged; {
 		select {
 		case line := <-lines:
-			if logged = strings.Contains(line, "Connection refused"); logged && !strings.Contains(line, `"Connection refused\n\x1b[2Jfake line"`) {
+			if logged = strings.Contains(line, "Name does not resolve"); logged && !strings.Contains(line, `"Name does not resolve\n\x1b[2Jfake line"`) {
 				t.Errorf("stderr was logged raw: %q", line)
 			}
 		case <-timeout:
@@ -1164,17 +1130,11 @@ func TestStderrLogger_LimitsLoggedSize(t *testing.T) {
 			logs := testutil.CaptureLog(t)
 			l := &stderrLogger{port: 5432, budget: maxStderrLog}
 
-			// Output that is not logged does not use up the budget
-			writeStderr(t, l, strings.Repeat("noise", maxStderrLog))
-			if logs.String() != "" {
-				t.Fatalf("logged without verbose: %.100q", logs.String())
-			}
-
 			for range 5000 {
 				writeStderr(t, l, chunk)
 			}
-			if !strings.Contains(logs.String(), `Connection error: "broken pipe`) {
-				t.Error("the connection error was not logged")
+			if !strings.Contains(logs.String(), `stderr: "broken pipe`) {
+				t.Error("stderr was not logged")
 			}
 			if n := len(logs.String()); n > 5*maxStderrLog {
 				t.Errorf("logged %d bytes, want at most %d", n, 5*maxStderrLog)
