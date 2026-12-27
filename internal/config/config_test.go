@@ -123,70 +123,113 @@ func TestLoadConfig_WrongTypeStillFails(t *testing.T) {
 	}
 }
 
-func TestValidate_ApiVersion(t *testing.T) {
+// validConfig returns a config that passes Validate, with one route of each kind.
+func validConfig() *Config {
+	return &Config{
+		ApiVersion: CurrentApiVersion,
+		HTTP: HTTPConfig{
+			ListenAddr:  ":8989",
+			IdleTimeout: 60 * time.Minute,
+			K8s: K8sConfig{Routes: map[string]K8sRouteConfig{
+				"test.localhost": {Context: "test", Namespace: "default", Service: "test-svc", Port: 8080},
+			}},
+		},
+		TCP: TCPConfig{K8s: TCPK8sConfig{
+			Routes: map[int]TCPRouteConfig{
+				5432: {Context: "test", Namespace: "default", Service: "postgresql", Port: 5432},
+			},
+			Jump: map[int]JumpRouteConfig{
+				3306: {
+					Context:   "test",
+					Namespace: "default",
+					Via:       ViaConfig{Service: "backend-api"},
+					Target:    TargetConfig{Host: "mydb.rds.amazonaws.com", Port: 3306},
+				},
+			},
+		}},
+	}
+}
+
+func TestValidate(t *testing.T) {
+	httpRoute := func(edit func(*K8sRouteConfig)) func(*Config) {
+		return func(c *Config) {
+			route := c.HTTP.K8s.Routes["test.localhost"]
+			edit(&route)
+			c.HTTP.K8s.Routes["test.localhost"] = route
+		}
+	}
+	jumpRoute := func(edit func(*JumpRouteConfig)) func(*Config) {
+		return func(c *Config) {
+			route := c.TCP.K8s.Jump[3306]
+			edit(&route)
+			c.TCP.K8s.Jump[3306] = route
+		}
+	}
+	via := func(via ViaConfig) func(*Config) {
+		return jumpRoute(func(r *JumpRouteConfig) { r.Via = via })
+	}
+
 	tests := []struct {
-		name       string
-		apiVersion string
-		wantErr    bool
-		errContain string
+		name    string
+		edit    func(*Config)
+		wantErr string // empty means valid
 	}{
-		{
-			name:       "empty apiVersion defaults to current",
-			apiVersion: "",
-			wantErr:    false,
-		},
-		{
-			name:       "current apiVersion is valid",
-			apiVersion: CurrentApiVersion,
-			wantErr:    false,
-		},
-		{
-			name:       "unsupported apiVersion fails",
-			apiVersion: "autotunnel/v99",
-			wantErr:    true,
-			errContain: "unsupported config apiVersion",
-		},
-		{
-			name:       "wrong format apiVersion fails",
-			apiVersion: "v1",
-			wantErr:    true,
-			errContain: "unsupported config apiVersion",
-		},
+		{"one route of each kind", func(*Config) {}, ""},
+		{"HTTP only", func(c *Config) { c.TCP = TCPConfig{} }, ""},
+
+		{"empty apiVersion defaults to current", func(c *Config) { c.ApiVersion = "" }, ""},
+		{"unsupported apiVersion", func(c *Config) { c.ApiVersion = "autotunnel/v99" }, "unsupported config apiVersion"},
+		{"wrong format apiVersion", func(c *Config) { c.ApiVersion = "v1" }, "unsupported config apiVersion"},
+		{"empty listen address", func(c *Config) { c.HTTP.ListenAddr = "" }, "http.listen is required"},
+		{"zero idle timeout", func(c *Config) { c.HTTP.IdleTimeout = 0 }, "idle_timeout must be positive"},
+		{"negative idle timeout", func(c *Config) { c.HTTP.IdleTimeout = -time.Minute }, "idle_timeout must be positive"},
+
+		{"HTTP port zero", httpRoute(func(r *K8sRouteConfig) { r.Port = 0 }), `route "test.localhost": port must be between`},
+		{"HTTP port too high", httpRoute(func(r *K8sRouteConfig) { r.Port = 65536 }), `route "test.localhost": port must be between`},
+		{"HTTP pod only", httpRoute(func(r *K8sRouteConfig) { r.Service, r.Pod = "", "my-debug-pod" }), ""},
+		{"HTTP no service or pod", httpRoute(func(r *K8sRouteConfig) { r.Service = "" }), "either service or pod is required"},
+		{"HTTP both service and pod", httpRoute(func(r *K8sRouteConfig) { r.Pod = "my-pod" }), "cannot specify both service and pod"},
+		{"HTTP empty context", httpRoute(func(r *K8sRouteConfig) { r.Context = "" }), `route "test.localhost": context is required`},
+		{"HTTP empty namespace", httpRoute(func(r *K8sRouteConfig) { r.Namespace = "" }), `route "test.localhost": namespace is required`},
+
+		{"TCP port used by a route and a jump", func(c *Config) {
+			c.TCP.K8s.Routes[3306] = TCPRouteConfig{Context: "test", Namespace: "default", Service: "mysql", Port: 3306}
+		}, "port already used in tcp.k8s.routes"},
+		{"TCP port used by http.listen", func(c *Config) { c.HTTP.ListenAddr = ":5432" }, "tcp.k8s.routes[5432]: conflicts with http.listen port"},
+		{"negative TCP idle timeout", func(c *Config) { c.TCP.IdleTimeout = -time.Minute }, "tcp.idle_timeout cannot be negative"},
+		{"TCP route without a target", func(c *Config) { c.TCP.K8s.Routes[5432] = TCPRouteConfig{} }, "tcp.k8s.routes[5432]: context is required"},
+
+		{"jump via pod and container", via(ViaConfig{Pod: "bastion-pod", Container: "main"}), ""},
+		{"jump without via", via(ViaConfig{}), "via.pod or via.service is required"},
+		{"jump via both pod and service", via(ViaConfig{Pod: "bastion-pod", Service: "backend-api"}), "cannot specify both via.pod and via.service"},
+		{"jump create", via(ViaConfig{Pod: "autotunnel-jump", Create: &CreateConfig{Image: "alpine:3.19"}}), ""},
+		{"jump create with service", via(ViaConfig{Service: "backend-api", Create: &CreateConfig{Image: "alpine:3.19"}}), "via.create cannot be used with via.service"},
+		{"jump create without pod", via(ViaConfig{Create: &CreateConfig{Image: "alpine:3.19"}}), "via.pod or via.service is required"},
+		{"jump create without image", via(ViaConfig{Pod: "autotunnel-jump", Create: &CreateConfig{}}), "via.create.image is required"},
+		{"jump create with invalid image", via(ViaConfig{Pod: "autotunnel-jump", Create: &CreateConfig{Image: "alpine; rm -rf /"}}), `via.create.image "alpine; rm -rf /" is invalid`},
+		{"jump without target host", jumpRoute(func(r *JumpRouteConfig) { r.Target.Host = "" }), "target.host is required"},
+		{"jump with invalid target host", jumpRoute(func(r *JumpRouteConfig) { r.Target.Host = "foo; rm -rf /" }), "invalid characters"},
+		{"jump with invalid target port", jumpRoute(func(r *JumpRouteConfig) { r.Target.Port = 0 }), "target.port must be between"},
+		{"jump with invalid method", jumpRoute(func(r *JumpRouteConfig) { r.Method = "invalid-method" }), "unsupported method"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{
-				ApiVersion: tt.apiVersion,
-				HTTP: HTTPConfig{
-					ListenAddr:  ":8989",
-					IdleTimeout: 60 * time.Minute,
-					K8s: K8sConfig{
-						Routes: map[string]K8sRouteConfig{
-							"test.localhost": {
-								Context:   "test-context",
-								Namespace: "default",
-								Service:   "test-service",
-								Port:      8080,
-							},
-						},
-					},
-				},
-			}
+			cfg := validConfig()
+			tt.edit(cfg)
 
 			err := cfg.Validate()
-			if tt.wantErr {
-				if err == nil {
-					t.Error("expected error but got nil")
-					return
-				}
-				if tt.errContain != "" && !strings.Contains(err.Error(), tt.errContain) {
-					t.Errorf("expected error to contain %q, got %q", tt.errContain, err.Error())
-				}
-			} else {
+			if tt.wantErr == "" {
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
 				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("no error, want one with %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %v, want one with %q", err, tt.wantErr)
 			}
 		})
 	}
@@ -328,272 +371,10 @@ http:
 	}
 }
 
-func TestValidate_InvalidPort(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-			K8s: K8sConfig{
-				Routes: map[string]K8sRouteConfig{
-					"test.localhost": {
-						Context:   "test",
-						Namespace: "default",
-						Service:   "test-svc",
-						Port:      0, // Invalid
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for invalid port")
-	}
-	if !strings.Contains(err.Error(), "port must be between") {
-		t.Errorf("expected error about port, got: %v", err)
-	}
-}
-
-func TestValidate_PodOnlyRoute(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-			K8s: K8sConfig{
-				Routes: map[string]K8sRouteConfig{
-					"debug.localhost": {
-						Context:   "test",
-						Namespace: "default",
-						Pod:       "my-debug-pod", // Pod instead of Service
-						Port:      8080,
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err != nil {
-		t.Errorf("unexpected error for pod-only route: %v", err)
-	}
-}
-
-func TestValidate_NoServiceOrPod(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-			K8s: K8sConfig{
-				Routes: map[string]K8sRouteConfig{
-					"test.localhost": {
-						Context:   "test",
-						Namespace: "default",
-						// Neither Service nor Pod specified
-						Port: 8080,
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error when neither service nor pod is specified")
-	}
-	if !strings.Contains(err.Error(), "either service or pod is required") {
-		t.Errorf("expected error about missing service/pod, got: %v", err)
-	}
-}
-
-func TestValidate_BothServiceAndPod(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-			K8s: K8sConfig{
-				Routes: map[string]K8sRouteConfig{
-					"test.localhost": {
-						Context:   "test",
-						Namespace: "default",
-						Service:   "my-service",
-						Pod:       "my-pod", // Both specified - should fail
-						Port:      8080,
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error when both service and pod are specified")
-	}
-	if !strings.Contains(err.Error(), "cannot specify both service and pod") {
-		t.Errorf("expected error about mutual exclusivity, got: %v", err)
-	}
-}
-
-func TestValidate_EmptyListenAddr(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  "", // Empty - should fail
-			IdleTimeout: 60 * time.Minute,
-			K8s: K8sConfig{
-				Routes: map[string]K8sRouteConfig{
-					"test.localhost": {
-						Context:   "test",
-						Namespace: "default",
-						Service:   "test-svc",
-						Port:      8080,
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for empty listen address")
-	}
-	if !strings.Contains(err.Error(), "http.listen is required") {
-		t.Errorf("expected error about listen address, got: %v", err)
-	}
-}
-
-func TestValidate_InvalidIdleTimeout(t *testing.T) {
-	tests := []struct {
-		name    string
-		timeout time.Duration
-	}{
-		{"zero timeout", 0},
-		{"negative timeout", -1 * time.Minute},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{
-				ApiVersion: CurrentApiVersion,
-				HTTP: HTTPConfig{
-					ListenAddr:  ":8989",
-					IdleTimeout: tt.timeout,
-					K8s: K8sConfig{
-						Routes: map[string]K8sRouteConfig{
-							"test.localhost": {
-								Context:   "test",
-								Namespace: "default",
-								Service:   "test-svc",
-								Port:      8080,
-							},
-						},
-					},
-				},
-			}
-
-			err := cfg.Validate()
-			if err == nil {
-				t.Error("expected error for invalid idle timeout")
-			}
-			if !strings.Contains(err.Error(), "idle_timeout must be positive") {
-				t.Errorf("expected error about idle timeout, got: %v", err)
-			}
-		})
-	}
-}
-
-func TestValidate_EmptyContext(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-			K8s: K8sConfig{
-				Routes: map[string]K8sRouteConfig{
-					"test.localhost": {
-						Context:   "", // Empty - should fail
-						Namespace: "default",
-						Service:   "test-svc",
-						Port:      8080,
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for empty context")
-	}
-	if !strings.Contains(err.Error(), "context is required") {
-		t.Errorf("expected error about context, got: %v", err)
-	}
-}
-
-func TestValidate_EmptyNamespace(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-			K8s: K8sConfig{
-				Routes: map[string]K8sRouteConfig{
-					"test.localhost": {
-						Context:   "test",
-						Namespace: "", // Empty - should fail
-						Service:   "test-svc",
-						Port:      8080,
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for empty namespace")
-	}
-	if !strings.Contains(err.Error(), "namespace is required") {
-		t.Errorf("expected error about namespace, got: %v", err)
-	}
-}
-
-func TestValidate_PortTooHigh(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-			K8s: K8sConfig{
-				Routes: map[string]K8sRouteConfig{
-					"test.localhost": {
-						Context:   "test",
-						Namespace: "default",
-						Service:   "test-svc",
-						Port:      65536, // Too high - should fail
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for port too high")
-	}
-	if !strings.Contains(err.Error(), "port must be between") {
-		t.Errorf("expected error about port, got: %v", err)
-	}
-}
-
 func TestLoadConfig_FileNotFound(t *testing.T) {
 	_, err := LoadConfig("/nonexistent/path/config.yaml")
 	if err == nil {
-		t.Error("expected error for non-existent file")
+		t.Fatal("expected error for non-existent file")
 	}
 	if !strings.Contains(err.Error(), "failed to read config file") {
 		t.Errorf("expected error about reading file, got: %v", err)
@@ -611,7 +392,7 @@ func TestLoadConfig_InvalidYAML(t *testing.T) {
 
 	_, err := LoadConfig(configPath)
 	if err == nil {
-		t.Error("expected error for invalid YAML")
+		t.Fatal("expected error for invalid YAML")
 	}
 	if !strings.Contains(err.Error(), "failed to parse config file") {
 		t.Errorf("expected error about parsing, got: %v", err)
@@ -640,7 +421,7 @@ http:
 
 	_, err := LoadConfig(configPath)
 	if err == nil {
-		t.Error("expected validation error")
+		t.Fatal("expected validation error")
 	}
 	if !strings.Contains(err.Error(), "http.listen is required") {
 		t.Errorf("expected validation error, got: %v", err)
@@ -1002,261 +783,6 @@ func TestLoadConfig_DynamicContexts(t *testing.T) {
 	}
 }
 
-// TestValidate_JumpRoute tests validation of jump routes
-func TestValidate_JumpRoute(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			IdleTimeout: 60 * time.Minute,
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					3306: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Service: "backend-api",
-						},
-						Target: TargetConfig{
-							Host: "mydb.rds.amazonaws.com",
-							Port: 3306,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err != nil {
-		t.Errorf("unexpected error for valid jump route: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteMissingVia tests that jump routes require via config
-func TestValidate_JumpRouteMissingVia(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					3306: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via:       ViaConfig{}, // Neither pod nor service
-						Target: TargetConfig{
-							Host: "mydb.rds.amazonaws.com",
-							Port: 3306,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for jump route without via config")
-	}
-	if !strings.Contains(err.Error(), "via.pod or via.service is required") {
-		t.Errorf("expected error about missing via, got: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteBothPodAndService tests that pod and service are mutually exclusive
-func TestValidate_JumpRouteBothPodAndService(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					3306: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Pod:     "bastion-pod",
-							Service: "backend-api", // Both specified
-						},
-						Target: TargetConfig{
-							Host: "mydb.rds.amazonaws.com",
-							Port: 3306,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for jump route with both pod and service")
-	}
-	if !strings.Contains(err.Error(), "cannot specify both via.pod and via.service") {
-		t.Errorf("expected error about mutual exclusivity, got: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteMissingTarget tests that target host is required
-func TestValidate_JumpRouteMissingTarget(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					3306: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Service: "backend-api",
-						},
-						Target: TargetConfig{
-							Host: "", // Missing
-							Port: 3306,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for jump route without target host")
-	}
-	if !strings.Contains(err.Error(), "target.host is required") {
-		t.Errorf("expected error about missing target host, got: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteInvalidTargetPort tests that target port must be valid
-func TestValidate_JumpRouteInvalidTargetPort(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					3306: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Service: "backend-api",
-						},
-						Target: TargetConfig{
-							Host: "mydb.rds.amazonaws.com",
-							Port: 0, // Invalid
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for jump route with invalid target port")
-	}
-	if !strings.Contains(err.Error(), "target.port must be between") {
-		t.Errorf("expected error about invalid target port, got: %v", err)
-	}
-}
-
-// TestValidate_PortCollisionBetweenRoutesAndJump tests port collision detection
-func TestValidate_PortCollisionBetweenRoutesAndJump(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Routes: map[int]TCPRouteConfig{
-					3306: {
-						Context:   "test-context",
-						Namespace: "default",
-						Service:   "mysql",
-						Port:      3306,
-					},
-				},
-				Jump: map[int]JumpRouteConfig{
-					3306: { // Same port - collision!
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Service: "backend-api",
-						},
-						Target: TargetConfig{
-							Host: "mydb.rds.amazonaws.com",
-							Port: 3306,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for port collision between routes and jump")
-	}
-	if !strings.Contains(err.Error(), "port already used in tcp.k8s.routes") {
-		t.Errorf("expected error about port collision, got: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteWithDirectPod tests jump route with direct pod targeting
-func TestValidate_JumpRouteWithDirectPod(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					3306: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Pod:       "bastion-pod",
-							Container: "main", // Optional container
-						},
-						Target: TargetConfig{
-							Host: "mydb.rds.amazonaws.com",
-							Port: 3306,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err != nil {
-		t.Errorf("unexpected error for jump route with direct pod: %v", err)
-	}
-}
-
 // TestLoadConfig_WithJumpRoutes tests loading config with jump routes
 func TestLoadConfig_WithJumpRoutes(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -1387,39 +913,6 @@ func TestIsValidTargetHost(t *testing.T) {
 	}
 }
 
-func TestValidate_JumpRouteInvalidTargetHost(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					3306: {
-						Context:   "test",
-						Namespace: "default",
-						Via:       ViaConfig{Pod: "bastion"},
-						Target: TargetConfig{
-							Host: "foo; rm -rf /", // Command injection attempt
-							Port: 3306,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for invalid target host")
-	}
-	if !strings.Contains(err.Error(), "invalid characters") {
-		t.Errorf("expected error about invalid characters, got: %v", err)
-	}
-}
-
 // TestJumpRouteConfig_GetMethod tests the GetMethod() helper
 func TestJumpRouteConfig_GetMethod(t *testing.T) {
 	tests := []struct {
@@ -1439,231 +932,6 @@ func TestJumpRouteConfig_GetMethod(t *testing.T) {
 				t.Errorf("GetMethod() = %q, want %q", got, tt.expected)
 			}
 		})
-	}
-}
-
-// TestValidate_JumpRouteInvalidMethod tests validation of unsupported method
-func TestValidate_JumpRouteInvalidMethod(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					3306: {
-						Context:   "test",
-						Namespace: "default",
-						Via:       ViaConfig{Pod: "bastion"},
-						Target:    TargetConfig{Host: "db.internal", Port: 3306},
-						Method:    "invalid-method",
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for invalid method")
-	}
-	if !strings.Contains(err.Error(), "unsupported method") {
-		t.Errorf("expected error about unsupported method, got: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteWithCreate tests valid jump route with create config
-func TestValidate_JumpRouteWithCreate(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					5432: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Pod: "autotunnel-jump",
-							Create: &CreateConfig{
-								Image: "alpine:3.19",
-							},
-						},
-						Target: TargetConfig{
-							Host: "postgres.internal",
-							Port: 5432,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err != nil {
-		t.Errorf("unexpected error for valid jump route with create: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteCreateWithService tests that create cannot be used with service
-func TestValidate_JumpRouteCreateWithService(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					5432: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Service: "backend-api",
-							Create: &CreateConfig{
-								Image: "alpine:3.19",
-							},
-						},
-						Target: TargetConfig{
-							Host: "postgres.internal",
-							Port: 5432,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for create with service")
-	}
-	if !strings.Contains(err.Error(), "via.create cannot be used with via.service") {
-		t.Errorf("expected error about create with service, got: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteCreateWithoutPod tests that create requires pod
-func TestValidate_JumpRouteCreateWithoutPod(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					5432: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							// Pod is missing, but create is specified
-							Create: &CreateConfig{
-								Image: "alpine:3.19",
-							},
-						},
-						Target: TargetConfig{
-							Host: "postgres.internal",
-							Port: 5432,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for create without pod")
-	}
-	// Note: The "via.pod or via.service is required" error comes first
-	if !strings.Contains(err.Error(), "via.pod or via.service is required") {
-		t.Errorf("expected error about missing via, got: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteCreateMissingImage tests that create requires image
-func TestValidate_JumpRouteCreateMissingImage(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					5432: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Pod: "autotunnel-jump",
-							Create: &CreateConfig{
-								Image: "", // Missing image
-							},
-						},
-						Target: TargetConfig{
-							Host: "postgres.internal",
-							Port: 5432,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for create without image")
-	}
-	if !strings.Contains(err.Error(), "via.create.image is required") {
-		t.Errorf("expected error about missing image, got: %v", err)
-	}
-}
-
-// TestValidate_JumpRouteCreateInvalidImage tests that invalid image names are rejected
-func TestValidate_JumpRouteCreateInvalidImage(t *testing.T) {
-	cfg := &Config{
-		ApiVersion: CurrentApiVersion,
-		HTTP: HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-		},
-		TCP: TCPConfig{
-			K8s: TCPK8sConfig{
-				Jump: map[int]JumpRouteConfig{
-					5432: {
-						Context:   "test-context",
-						Namespace: "default",
-						Via: ViaConfig{
-							Pod: "autotunnel-jump",
-							Create: &CreateConfig{
-								Image: "alpine; rm -rf /", // Command injection attempt
-							},
-						},
-						Target: TargetConfig{
-							Host: "postgres.internal",
-							Port: 5432,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := cfg.Validate()
-	if err == nil {
-		t.Error("expected error for invalid image name")
-	}
-	if !strings.Contains(err.Error(), "via.create.image") && !strings.Contains(err.Error(), "invalid") {
-		t.Errorf("expected error about invalid image, got: %v", err)
 	}
 }
 
@@ -1694,6 +962,8 @@ func TestIsValidImageName(t *testing.T) {
 		{"alpine'test", false},
 		{"alpine\"test", false},
 		{"alpine test", false},
+		{"alpine\n", false},
+		{"alpine\ttest", false},
 
 		// Invalid - special characters
 		{"", false},
