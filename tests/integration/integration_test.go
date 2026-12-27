@@ -18,14 +18,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atas/autotunnel/internal/config"
 	"golang.org/x/net/websocket"
+	"gopkg.in/yaml.v3"
 )
 
 const (
 	proxyAddr   = "localhost:18989" // Use non-standard port to avoid conflicts
 	testTimeout = 60 * time.Second
-	idleTimeout = "10s" // Short idle timeout for testing
+	idleTimeout = 10 * time.Second // Short idle timeout for testing
+
+	testNamespace = "autotunnel-test"
 )
+
+// tcpTarget is the service the jump tests reach through a jump pod.
+var tcpTarget = config.TargetConfig{Host: "tcp-target.autotunnel-test.svc.cluster.local", Port: 3306}
 
 // getTestContext returns the Kubernetes context to use for tests.
 // Defaults to "default" (k3s default) but can be overridden via K8S_CONTEXT env var.
@@ -114,34 +121,124 @@ func echoRoundTrip(localPort int, data string) error {
 	return nil
 }
 
-// writeTestConfig creates a temporary config file for testing
+// get requests / from the proxy with the given Host header.
+func get(t *testing.T, host string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
+	if err != nil {
+		t.Fatalf("Failed to create request: %v", err)
+	}
+	req.Host = host
+
+	client := &http.Client{Timeout: testTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Request to %s failed: %v", host, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("Failed to read the response from %s: %v", host, err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+// deletePod deletes a pod left over from an earlier run, waiting until it is gone, and again
+// when the test ends.
+func deletePod(t *testing.T, name string) {
+	t.Helper()
+	del := func() error {
+		// A jump pod's sleep ignores SIGTERM, so it would stay for its whole grace period
+		output, err := exec.Command("kubectl", "delete", "pod", name,
+			"-n", testNamespace, "--ignore-not-found", "--grace-period=1").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("failed to delete pod %s: %w: %s", name, err, output)
+		}
+		return nil
+	}
+	if err := del(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := del(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// podField returns one field of a pod.
+func podField(t *testing.T, name, jsonpath string) string {
+	t.Helper()
+	output, err := exec.Command("kubectl", "get", "pod", name,
+		"-n", testNamespace, "-o", "jsonpath="+jsonpath).Output()
+	if err != nil {
+		t.Fatalf("Failed to get %s of pod %s: %v", jsonpath, name, err)
+	}
+	return string(output)
+}
+
+type (
+	serviceConfig  = config.K8sRouteConfig
+	tcpRouteConfig = config.TCPRouteConfig
+)
+
+// testConfig returns a config with the given routes. Without HTTP routes it gets a dummy one.
+func testConfig(httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRouteConfig, jumpRoutes map[int]config.JumpRouteConfig) *config.Config {
+	kubeconfig := os.Getenv("KUBECONFIG")
+	if kubeconfig == "" {
+		kubeconfig = filepath.Join(os.Getenv("HOME"), ".kube", "config")
+	}
+	if len(httpServices) == 0 {
+		httpServices = map[string]serviceConfig{
+			"dummy.test": {Context: getTestContext(), Namespace: testNamespace, Service: "nginx", Port: 80},
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.ApiVersion = config.CurrentApiVersion
+	cfg.Verbose = true
+	cfg.AutoReloadConfig = new(false)
+	cfg.HTTP.ListenAddr = ":18989"
+	cfg.HTTP.IdleTimeout = idleTimeout
+	cfg.HTTP.K8s.Kubeconfig = kubeconfig
+	cfg.HTTP.K8s.Routes = httpServices
+	cfg.TCP.IdleTimeout = idleTimeout
+	cfg.TCP.K8s.Kubeconfig = kubeconfig
+	cfg.TCP.K8s.Routes = tcpRoutes
+	cfg.TCP.K8s.Jump = jumpRoutes
+	return cfg
+}
+
+func saveConfig(t *testing.T, path string, cfg *config.Config) {
+	t.Helper()
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("Failed to marshal config: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+}
+
+// writeTestConfig creates a temporary config file with HTTP routes
 func writeTestConfig(t *testing.T, services map[string]serviceConfig) string {
 	t.Helper()
 	return writeTestConfigWithJump(t, services, nil, nil)
 }
 
-type serviceConfig struct {
-	Context   string
-	Namespace string
-	Service   string // Service name (mutually exclusive with Pod)
-	Pod       string // Pod name for direct targeting (mutually exclusive with Service)
-	Port      int
-	Scheme    string // "http" or "https" for X-Forwarded-Proto header
-}
-
-// tcpRouteConfig represents a TCP route configuration for tests
-type tcpRouteConfig struct {
-	Context   string
-	Namespace string
-	Service   string
-	Pod       string
-	Port      int
-}
-
-// writeTestConfigWithTCP creates a test configuration file with both HTTP and TCP routes
+// writeTestConfigWithTCP creates a temporary config file with both HTTP and TCP routes
 func writeTestConfigWithTCP(t *testing.T, httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRouteConfig) string {
 	t.Helper()
 	return writeTestConfigWithJump(t, httpServices, tcpRoutes, nil)
+}
+
+// writeTestConfigWithJump creates a temporary config file with HTTP, TCP, and jump routes
+func writeTestConfigWithJump(t *testing.T, httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRouteConfig, jumpRoutes map[int]config.JumpRouteConfig) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "autotunnel.yaml")
+	saveConfig(t, path, testConfig(httpServices, tcpRoutes, jumpRoutes))
+	return path
 }
 
 // TestBasicProxyConnection tests that requests are proxied through a tunnel
@@ -172,55 +269,31 @@ func TestBasicProxyConnection(t *testing.T) {
 	tests := []struct {
 		name             string
 		host             string
-		path             string
 		wantStatus       int
 		wantBodyContains string
 	}{
 		{
 			name:             "nginx service",
 			host:             "nginx.test",
-			path:             "/",
 			wantStatus:       http.StatusOK,
 			wantBodyContains: "nginx",
 		},
 		{
 			name:             "echo service",
 			host:             "echo.test",
-			path:             "/",
 			wantStatus:       http.StatusOK,
 			wantBodyContains: "autotunnel-integration-test",
 		},
 	}
 
-	client := &http.Client{
-		Timeout: testTimeout,
-	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create request with custom Host header
-			req, err := http.NewRequest("GET", fmt.Sprintf("http://%s%s", proxyAddr, tt.path), nil)
-			if err != nil {
-				t.Fatalf("Failed to create request: %v", err)
+			status, body := get(t, tt.host)
+			if status != tt.wantStatus {
+				t.Errorf("Status = %d, want %d", status, tt.wantStatus)
 			}
-			req.Host = tt.host
-
-			// Make request
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Fatalf("Request failed: %v", err)
-			}
-			defer resp.Body.Close()
-
-			// Check status
-			if resp.StatusCode != tt.wantStatus {
-				t.Errorf("Status = %d, want %d", resp.StatusCode, tt.wantStatus)
-			}
-
-			// Check body contains expected string
-			body, _ := io.ReadAll(resp.Body)
-			if !strings.Contains(strings.ToLower(string(body)), strings.ToLower(tt.wantBodyContains)) {
-				t.Errorf("Body does not contain %q: %s", tt.wantBodyContains, string(body))
+			if !strings.Contains(strings.ToLower(body), strings.ToLower(tt.wantBodyContains)) {
+				t.Errorf("Body does not contain %q: %s", tt.wantBodyContains, body)
 			}
 		})
 	}
@@ -242,19 +315,9 @@ func TestUnknownHostReturns502(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
-	req, _ := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-	req.Host = "unknown.test"
-
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
+	status, _ := get(t, "unknown.test")
+	if status != http.StatusBadGateway {
+		t.Errorf("Status = %d, want %d", status, http.StatusBadGateway)
 	}
 }
 
@@ -274,21 +337,10 @@ func TestMultipleRequestsReusesTunnel(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
 	// Make multiple requests
 	for i := 0; i < 5; i++ {
-		req, _ := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-		req.Host = "nginx.test"
-
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request %d failed: %v", i, err)
-		}
-		resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Request %d: Status = %d, want %d", i, resp.StatusCode, http.StatusOK)
+		if status, _ := get(t, "nginx.test"); status != http.StatusOK {
+			t.Errorf("Request %d: Status = %d, want %d", i, status, http.StatusOK)
 		}
 	}
 }
@@ -310,15 +362,7 @@ func TestGracefulShutdown(t *testing.T) {
 	defer cleanup()
 
 	// Make a request to create a tunnel
-	client := &http.Client{Timeout: testTimeout}
-	req, _ := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-	req.Host = "nginx.test"
-
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Request failed: %v", err)
-	}
-	resp.Body.Close()
+	get(t, "nginx.test")
 
 	start := time.Now()
 	cleanup()
@@ -347,27 +391,13 @@ func TestDirectPodTargeting(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
-	req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-	req.Host = "standalone.test"
-
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusOK)
+	status, body := get(t, "standalone.test")
+	if status != http.StatusOK {
+		t.Errorf("Status = %d, want %d", status, http.StatusOK)
 	}
 
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "direct-pod-test") {
-		t.Errorf("Body does not contain 'direct-pod-test': %s", string(body))
+	if !strings.Contains(body, "direct-pod-test") {
+		t.Errorf("Body does not contain 'direct-pod-test': %s", body)
 	}
 }
 
@@ -388,42 +418,26 @@ func TestXForwardedHeaders(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
-	req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
+	status, body := get(t, "headers.test")
+	if status != http.StatusOK {
+		t.Errorf("Status = %d, want %d", status, http.StatusOK)
 	}
-	req.Host = "headers.test"
-
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusOK)
-	}
-
-	body, _ := io.ReadAll(resp.Body)
-	bodyStr := string(body)
 
 	// Parse JSON response from echo-server
 	var response map[string]interface{}
-	if err := json.Unmarshal(body, &response); err != nil {
-		t.Logf("Response body: %s", bodyStr)
+	if err := json.Unmarshal([]byte(body), &response); err != nil {
+		t.Logf("Response body: %s", body)
 		t.Fatalf("Failed to parse JSON response: %v", err)
 	}
 
 	// Check headers in the response
 	request, ok := response["request"].(map[string]interface{})
 	if !ok {
-		t.Fatalf("No 'request' field in response: %s", bodyStr)
+		t.Fatalf("No 'request' field in response: %s", body)
 	}
 	headers, ok := request["headers"].(map[string]interface{})
 	if !ok {
-		t.Fatalf("No 'headers' field in request: %s", bodyStr)
+		t.Fatalf("No 'headers' field in request: %s", body)
 	}
 
 	// Check X-Forwarded-Proto
@@ -524,28 +538,14 @@ func TestHostHeaderWithPort(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
 	// Host header includes port number - should still route correctly
-	req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-	req.Host = "nginx.test:18989" // Host with port
-
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusOK)
+	status, body := get(t, "nginx.test:18989") // Host with port
+	if status != http.StatusOK {
+		t.Errorf("Status = %d, want %d", status, http.StatusOK)
 	}
 
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(strings.ToLower(string(body)), "nginx") {
-		t.Errorf("Body does not contain 'nginx': %s", string(body))
+	if !strings.Contains(strings.ToLower(body), "nginx") {
+		t.Errorf("Body does not contain 'nginx': %s", body)
 	}
 }
 
@@ -678,27 +678,13 @@ func TestNamedPortResolution(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
-	req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-	req.Host = "named-port.test"
-
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusOK)
+	status, body := get(t, "named-port.test")
+	if status != http.StatusOK {
+		t.Errorf("Status = %d, want %d", status, http.StatusOK)
 	}
 
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "named-port-test") {
-		t.Errorf("Body does not contain 'named-port-test': %s", string(body))
+	if !strings.Contains(body, "named-port-test") {
+		t.Errorf("Body does not contain 'named-port-test': %s", body)
 	}
 }
 
@@ -734,8 +720,6 @@ func TestMultiPortServiceRouting(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
 	tests := []struct {
 		host         string
 		expectedBody string
@@ -747,25 +731,13 @@ func TestMultiPortServiceRouting(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.host, func(t *testing.T) {
-			req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-			if err != nil {
-				t.Fatalf("Failed to create request: %v", err)
-			}
-			req.Host = tt.host
-
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Fatalf("Request failed: %v", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusOK)
+			status, body := get(t, tt.host)
+			if status != http.StatusOK {
+				t.Errorf("Status = %d, want %d", status, http.StatusOK)
 			}
 
-			body, _ := io.ReadAll(resp.Body)
-			if !strings.Contains(string(body), tt.expectedBody) {
-				t.Errorf("Body does not contain %q: %s", tt.expectedBody, string(body))
+			if !strings.Contains(body, tt.expectedBody) {
+				t.Errorf("Body does not contain %q: %s", tt.expectedBody, body)
 			}
 		})
 	}
@@ -866,20 +838,11 @@ func TestServiceNotFound(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
-	req, _ := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-	req.Host = "nonexistent.test"
-
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Request failed: %v", err)
-	}
-	defer resp.Body.Close()
+	status, _ := get(t, "nonexistent.test")
 
 	// Should get 502 Bad Gateway for a service that can't be reached
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Errorf("Status = %d, want %d (Bad Gateway)", resp.StatusCode, http.StatusBadGateway)
+	if status != http.StatusBadGateway {
+		t.Errorf("Status = %d, want %d (Bad Gateway)", status, http.StatusBadGateway)
 	}
 }
 
@@ -971,24 +934,14 @@ func TestHostHeaderCaseSensitivity(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-
 	// Test with different case variations
 	hosts := []string{"NGINX.TEST", "Nginx.Test", "nGiNx.TeSt"}
 
 	for _, host := range hosts {
 		t.Run(host, func(t *testing.T) {
-			req, _ := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-			req.Host = host
-
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Fatalf("Request failed: %v", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				t.Errorf("Host %q: expected status 200, got %d", host, resp.StatusCode)
+			status, _ := get(t, host)
+			if status != http.StatusOK {
+				t.Errorf("Host %q: expected status 200, got %d", host, status)
 			}
 		})
 	}
@@ -1288,153 +1241,16 @@ func TestTCPBidirectionalData(t *testing.T) {
 // Jump-Host TCP Forwarding Tests
 // ============================================================================
 
-// jumpRouteConfig represents a jump-host route configuration for tests
-type jumpRouteConfig struct {
-	Context       string
-	Namespace     string
-	ViaService    string        // Jump pod discovered via service (mutually exclusive with ViaPod)
-	ViaPod        string        // Jump pod by direct name (mutually exclusive with ViaService)
-	Container     string        // Optional container name for multi-container pods
-	CreateImage   string        // Optional: auto-create pod with this image if it doesn't exist
-	CreateCommand []string      // Optional: custom command for auto-created pod (default: ["sleep", "infinity"])
-	CreateTimeout time.Duration // Optional: timeout for pod readiness (default: 60s)
-	TargetHost    string        // Target host (e.g., tcp-target.autotunnel-test.svc.cluster.local)
-	TargetPort    int           // Target port
-}
-
-// writeTestConfigWithJump creates a test configuration file with HTTP, TCP, and jump routes
-func writeTestConfigWithJump(t *testing.T, httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRouteConfig, jumpRoutes map[int]jumpRouteConfig) string {
-	t.Helper()
-
-	kubeconfig := os.Getenv("KUBECONFIG")
-	if kubeconfig == "" {
-		kubeconfig = filepath.Join(os.Getenv("HOME"), ".kube", "config")
-	}
-
-	var sb strings.Builder
-	sb.WriteString("apiVersion: autotunnel/v1\n")
-	sb.WriteString("verbose: true\n")
-	sb.WriteString("auto_reload_config: false\n")
-	sb.WriteString("http:\n")
-	sb.WriteString(fmt.Sprintf("  listen: \":%d\"\n", 18989))
-	sb.WriteString(fmt.Sprintf("  idle_timeout: %s\n", idleTimeout))
-	sb.WriteString("  k8s:\n")
-	sb.WriteString(fmt.Sprintf("    kubeconfig: %s\n", kubeconfig))
-	sb.WriteString("    routes:\n")
-
-	// Write HTTP routes (at least one required to prevent validation errors)
-	if len(httpServices) == 0 {
-		// Add a dummy HTTP route
-		sb.WriteString("      dummy.test:\n")
-		sb.WriteString(fmt.Sprintf("        context: %s\n", getTestContext()))
-		sb.WriteString("        namespace: autotunnel-test\n")
-		sb.WriteString("        service: nginx\n")
-		sb.WriteString("        port: 80\n")
-	} else {
-		for hostname, svc := range httpServices {
-			sb.WriteString(fmt.Sprintf("      %s:\n", hostname))
-			sb.WriteString(fmt.Sprintf("        context: %s\n", svc.Context))
-			sb.WriteString(fmt.Sprintf("        namespace: %s\n", svc.Namespace))
-			if svc.Pod != "" {
-				sb.WriteString(fmt.Sprintf("        pod: %s\n", svc.Pod))
-			} else {
-				sb.WriteString(fmt.Sprintf("        service: %s\n", svc.Service))
-			}
-			sb.WriteString(fmt.Sprintf("        port: %d\n", svc.Port))
-			if svc.Scheme != "" {
-				sb.WriteString(fmt.Sprintf("        scheme: %s\n", svc.Scheme))
-			}
-		}
-	}
-
-	// Write TCP section if we have routes or jump
-	if len(tcpRoutes) > 0 || len(jumpRoutes) > 0 {
-		sb.WriteString("\ntcp:\n")
-		sb.WriteString(fmt.Sprintf("  idle_timeout: %s\n", idleTimeout))
-		sb.WriteString("  k8s:\n")
-		sb.WriteString(fmt.Sprintf("    kubeconfig: %s\n", kubeconfig))
-
-		// Write direct TCP routes
-		if len(tcpRoutes) > 0 {
-			sb.WriteString("    routes:\n")
-			for port, route := range tcpRoutes {
-				sb.WriteString(fmt.Sprintf("      %d:\n", port))
-				sb.WriteString(fmt.Sprintf("        context: %s\n", route.Context))
-				sb.WriteString(fmt.Sprintf("        namespace: %s\n", route.Namespace))
-				if route.Pod != "" {
-					sb.WriteString(fmt.Sprintf("        pod: %s\n", route.Pod))
-				} else {
-					sb.WriteString(fmt.Sprintf("        service: %s\n", route.Service))
-				}
-				sb.WriteString(fmt.Sprintf("        port: %d\n", route.Port))
-			}
-		}
-
-		// Write jump-host routes
-		if len(jumpRoutes) > 0 {
-			sb.WriteString("    jump:\n")
-			for port, route := range jumpRoutes {
-				sb.WriteString(fmt.Sprintf("      %d:\n", port))
-				sb.WriteString(fmt.Sprintf("        context: %s\n", route.Context))
-				sb.WriteString(fmt.Sprintf("        namespace: %s\n", route.Namespace))
-				sb.WriteString("        via:\n")
-				if route.ViaPod != "" {
-					sb.WriteString(fmt.Sprintf("          pod: %s\n", route.ViaPod))
-				} else {
-					sb.WriteString(fmt.Sprintf("          service: %s\n", route.ViaService))
-				}
-				if route.Container != "" {
-					sb.WriteString(fmt.Sprintf("          container: %s\n", route.Container))
-				}
-				if route.CreateImage != "" {
-					sb.WriteString("          create:\n")
-					sb.WriteString(fmt.Sprintf("            image: %s\n", route.CreateImage))
-					if len(route.CreateCommand) > 0 {
-						sb.WriteString("            command:\n")
-						for _, cmd := range route.CreateCommand {
-							sb.WriteString(fmt.Sprintf("              - %q\n", cmd))
-						}
-					}
-					if route.CreateTimeout > 0 {
-						sb.WriteString(fmt.Sprintf("            timeout: %s\n", route.CreateTimeout))
-					}
-				}
-				sb.WriteString("        target:\n")
-				sb.WriteString(fmt.Sprintf("          host: %s\n", route.TargetHost))
-				sb.WriteString(fmt.Sprintf("          port: %d\n", route.TargetPort))
-			}
-		}
-	}
-
-	// Write to temp file
-	tmpFile, err := os.CreateTemp("", "autotunnel-test-config-*.yaml")
-	if err != nil {
-		t.Fatalf("Failed to create temp config: %v", err)
-	}
-
-	if _, err := tmpFile.WriteString(sb.String()); err != nil {
-		t.Fatalf("Failed to write temp config: %v", err)
-	}
-	tmpFile.Close()
-
-	t.Cleanup(func() {
-		os.Remove(tmpFile.Name())
-	})
-
-	return tmpFile.Name()
-}
-
 // TestJumpBasicConnection tests basic connectivity through a jump pod via service
 func TestJumpBasicConnection(t *testing.T) {
 	t.Log("Testing jump connection via bastion-jump service to tcp-target")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19100: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaService: "bastion-jump",
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Service: "bastion-jump"},
+			Target:    tcpTarget,
 		},
 	})
 
@@ -1450,13 +1266,12 @@ func TestJumpBasicConnection(t *testing.T) {
 func TestJumpViaPod(t *testing.T) {
 	t.Log("Testing jump connection via bastion-standalone pod directly")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19101: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaPod:     "bastion-standalone",
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Pod: "bastion-standalone"},
+			Target:    tcpTarget,
 		},
 	})
 
@@ -1472,13 +1287,12 @@ func TestJumpViaPod(t *testing.T) {
 func TestJumpBidirectionalData(t *testing.T) {
 	t.Log("Testing bidirectional data (100/1000/5000 bytes) through jump host")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19102: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaService: "bastion-jump",
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Service: "bastion-jump"},
+			Target:    tcpTarget,
 		},
 	})
 
@@ -1501,13 +1315,12 @@ func TestJumpBidirectionalData(t *testing.T) {
 func TestJumpMultipleConnections(t *testing.T) {
 	t.Log("Sending 5 sequential connections through bastion-jump")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19103: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaService: "bastion-jump",
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Service: "bastion-jump"},
+			Target:    tcpTarget,
 		},
 	})
 
@@ -1527,20 +1340,18 @@ func TestJumpMultipleConnections(t *testing.T) {
 func TestJumpMultipleRoutes(t *testing.T) {
 	t.Log("Testing two jump routes: via service (19104) and via pod (19105)")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19104: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaService: "bastion-jump",
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Service: "bastion-jump"},
+			Target:    tcpTarget,
 		},
 		19105: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaPod:     "bastion-standalone",
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Pod: "bastion-standalone"},
+			Target:    tcpTarget,
 		},
 	})
 
@@ -1569,13 +1380,12 @@ func TestJumpMultipleRoutes(t *testing.T) {
 func TestJumpConcurrentConnections(t *testing.T) {
 	t.Log("Sending 10 concurrent connections through bastion-jump")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19106: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaService: "bastion-jump",
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Service: "bastion-jump"},
+			Target:    tcpTarget,
 		},
 	})
 
@@ -1625,13 +1435,12 @@ func TestJumpMixedWithTCPRoutes(t *testing.T) {
 				Port:      9999,
 			},
 		},
-		map[int]jumpRouteConfig{
+		map[int]config.JumpRouteConfig{
 			19108: {
-				Context:    getTestContext(),
-				Namespace:  "autotunnel-test",
-				ViaService: "bastion-jump",
-				TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-				TargetPort: 3306,
+				Context:   getTestContext(),
+				Namespace: "autotunnel-test",
+				Via:       config.ViaConfig{Service: "bastion-jump"},
+				Target:    tcpTarget,
 			},
 		},
 	)
@@ -1660,39 +1469,19 @@ func TestJumpAutoCreatePod(t *testing.T) {
 	t.Log("Testing auto-creation of jump pod (autotunnel-jump-test) with alpine/socat")
 
 	podName := "autotunnel-jump-test"
-	namespace := "autotunnel-test"
-
-	// Clean up any existing pod from previous test runs
-	cleanupPod := func() {
-		cmd := exec.Command("kubectl", "delete", "pod", podName,
-			"-n", namespace,
-			"--ignore-not-found=true",
-			"--wait=false")
-		_ = cmd.Run()
-		// Wait a bit for deletion to propagate
-		time.Sleep(2 * time.Second)
-	}
-
-	// Initial cleanup
-	cleanupPod()
-	t.Cleanup(cleanupPod)
-
-	// Verify pod doesn't exist before test
-	checkCmd := exec.Command("kubectl", "get", "pod", podName, "-n", namespace)
-	if err := checkCmd.Run(); err == nil {
-		t.Fatalf("Pod %s/%s should not exist before test", namespace, podName)
-	}
+	deletePod(t, podName)
 
 	// Create config with auto-create enabled
 	// Using nicolaka/netshoot which has socat pre-installed
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19200: {
-			Context:     getTestContext(),
-			Namespace:   namespace,
-			ViaPod:      podName,
-			CreateImage: "alpine/socat:latest",
-			TargetHost:  "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort:  3306,
+			Context:   getTestContext(),
+			Namespace: testNamespace,
+			Via: config.ViaConfig{
+				Pod:    podName,
+				Create: &config.CreateConfig{Image: "alpine/socat:latest"},
+			},
+			Target: tcpTarget,
 		},
 	})
 
@@ -1700,59 +1489,23 @@ func TestJumpAutoCreatePod(t *testing.T) {
 	defer cleanup()
 
 	// Connect through the jump route - this should trigger pod creation
-	conn, err := net.DialTimeout("tcp", "localhost:19200", 90*time.Second) // Extended timeout for pod creation
-	if err != nil {
-		t.Fatalf("Failed to connect to jump tunnel (pod may not have been created): %v", err)
-	}
-	defer conn.Close()
-
-	// Set generous deadline for first connection (includes pod startup time)
-	if err := conn.SetDeadline(time.Now().Add(60 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	// Test that connection works
-	testData := []byte("Auto-created jump pod test!\n")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19200, "Auto-created jump pod test!\n"); err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify the pod was created with correct labels
-	verifyCmd := exec.Command("kubectl", "get", "pod", podName,
-		"-n", namespace,
-		"-o", "jsonpath={.metadata.labels.app\\.kubernetes\\.io/managed-by}")
-	output, err := verifyCmd.Output()
-	if err != nil {
-		t.Fatalf("Failed to verify pod was created: %v", err)
-	}
-
-	if string(output) != "autotunnel" {
-		t.Errorf("Pod managed-by label = %q, want 'autotunnel'", string(output))
+	output := podField(t, podName, "{.metadata.labels.app\\.kubernetes\\.io/managed-by}")
+	if output != "autotunnel" {
+		t.Errorf("Pod managed-by label = %q, want 'autotunnel'", output)
 	}
 
 	// Verify the name label
-	nameCmd := exec.Command("kubectl", "get", "pod", podName,
-		"-n", namespace,
-		"-o", "jsonpath={.metadata.labels.app\\.kubernetes\\.io/name}")
-	nameOutput, err := nameCmd.Output()
-	if err != nil {
-		t.Fatalf("Failed to get pod name label: %v", err)
+	nameLabel := podField(t, podName, "{.metadata.labels.app\\.kubernetes\\.io/name}")
+	if nameLabel != "autotunnel-jump" {
+		t.Errorf("Pod name label = %q, want 'autotunnel-jump'", nameLabel)
 	}
 
-	if string(nameOutput) != "autotunnel-jump" {
-		t.Errorf("Pod name label = %q, want 'autotunnel-jump'", string(nameOutput))
-	}
-
-	t.Logf("Successfully verified auto-created pod %s/%s with correct labels", namespace, podName)
+	t.Logf("Successfully verified auto-created pod %s/%s with correct labels", testNamespace, podName)
 }
 
 // TestJumpAutoCreatePodAlreadyExists tests that autotunnel uses an existing pod
@@ -1761,24 +1514,11 @@ func TestJumpAutoCreatePodAlreadyExists(t *testing.T) {
 	t.Log("Verifying existing pod is reused when auto-create is configured")
 
 	podName := "autotunnel-jump-preexist"
-	namespace := "autotunnel-test"
-
-	// Clean up any existing pod from previous test runs
-	cleanupPod := func() {
-		cmd := exec.Command("kubectl", "delete", "pod", podName,
-			"-n", namespace,
-			"--ignore-not-found=true",
-			"--wait=false")
-		_ = cmd.Run()
-		time.Sleep(2 * time.Second)
-	}
-
-	cleanupPod()
-	t.Cleanup(cleanupPod)
+	deletePod(t, podName)
 
 	// Pre-create the pod manually (simulating an existing pod)
 	createCmd := exec.Command("kubectl", "run", podName,
-		"-n", namespace,
+		"-n", testNamespace,
 		"--image=alpine/socat:latest",
 		"--restart=Never",
 		"--labels=app.kubernetes.io/name=preexist-test,app.kubernetes.io/managed-by=manual",
@@ -1789,20 +1529,21 @@ func TestJumpAutoCreatePodAlreadyExists(t *testing.T) {
 
 	// Wait for pod to be ready
 	waitCmd := exec.Command("kubectl", "wait", "--for=condition=Ready",
-		"pod/"+podName, "-n", namespace, "--timeout=120s")
+		"pod/"+podName, "-n", testNamespace, "--timeout=120s")
 	if err := waitCmd.Run(); err != nil {
 		t.Fatalf("Pod did not become ready: %v", err)
 	}
 
 	// Create config with auto-create enabled (even though pod exists)
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19201: {
-			Context:     getTestContext(),
-			Namespace:   namespace,
-			ViaPod:      podName,
-			CreateImage: "alpine:3.19", // Different image - should NOT be used
-			TargetHost:  "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort:  3306,
+			Context:   getTestContext(),
+			Namespace: testNamespace,
+			Via: config.ViaConfig{
+				Pod:    podName,
+				Create: &config.CreateConfig{Image: "alpine:3.19"}, // Different image - should NOT be used
+			},
+			Target: tcpTarget,
 		},
 	})
 
@@ -1815,34 +1556,26 @@ func TestJumpAutoCreatePodAlreadyExists(t *testing.T) {
 	}
 
 	// Verify the existing pod was used (labels should NOT have been changed)
-	verifyCmd := exec.Command("kubectl", "get", "pod", podName,
-		"-n", namespace,
-		"-o", "jsonpath={.metadata.labels.app\\.kubernetes\\.io/managed-by}")
-	output, err := verifyCmd.Output()
-	if err != nil {
-		t.Fatalf("Failed to verify pod labels: %v", err)
-	}
+	output := podField(t, podName, "{.metadata.labels.app\\.kubernetes\\.io/managed-by}")
 
 	// The original labels should still be there (not overwritten)
-	if string(output) != "manual" {
-		t.Errorf("Pod managed-by label = %q, want 'manual' (should use existing pod)", string(output))
+	if output != "manual" {
+		t.Errorf("Pod managed-by label = %q, want 'manual' (should use existing pod)", output)
 	}
 
-	t.Logf("Successfully verified existing pod %s/%s was used (not recreated)", namespace, podName)
+	t.Logf("Successfully verified existing pod %s/%s was used (not recreated)", testNamespace, podName)
 }
 
 // TestJumpMultiContainerPod tests selecting a specific container in a multi-container pod
 func TestJumpMultiContainerPod(t *testing.T) {
 	t.Log("Testing container selection in multi-container-bastion (socat container)")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19300: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaPod:     "multi-container-bastion",
-			Container:  "socat", // Specify the socat container (not main)
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Pod: "multi-container-bastion", Container: "socat"}, // Specify the socat container (not main)
+			Target:    tcpTarget,
 		},
 	})
 
@@ -1861,37 +1594,18 @@ func TestJumpAutoCreatePodCustomCommand(t *testing.T) {
 	t.Log("Testing auto-create with custom command (tail -f /dev/null)")
 
 	podName := "autotunnel-custom-cmd"
-	namespace := "autotunnel-test"
-
-	// Clean up any existing pod from previous test runs
-	cleanupPod := func() {
-		cmd := exec.Command("kubectl", "delete", "pod", podName,
-			"-n", namespace,
-			"--ignore-not-found=true",
-			"--wait=false")
-		_ = cmd.Run()
-		time.Sleep(2 * time.Second)
-	}
-
-	cleanupPod()
-	t.Cleanup(cleanupPod)
-
-	// Verify pod doesn't exist before test
-	checkCmd := exec.Command("kubectl", "get", "pod", podName, "-n", namespace)
-	if err := checkCmd.Run(); err == nil {
-		t.Fatalf("Pod %s/%s should not exist before test", namespace, podName)
-	}
+	deletePod(t, podName)
 
 	// Create config with auto-create enabled and custom command
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19301: {
-			Context:       getTestContext(),
-			Namespace:     namespace,
-			ViaPod:        podName,
-			CreateImage:   "alpine/socat:latest",
-			CreateCommand: []string{"tail", "-f", "/dev/null"}, // Custom command instead of default sleep
-			TargetHost:    "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort:    3306,
+			Context:   getTestContext(),
+			Namespace: testNamespace,
+			Via: config.ViaConfig{
+				Pod:    podName,
+				Create: &config.CreateConfig{Image: "alpine/socat:latest", Command: []string{"tail", "-f", "/dev/null"}}, // Custom command instead of default sleep
+			},
+			Target: tcpTarget,
 		},
 	})
 
@@ -1899,46 +1613,19 @@ func TestJumpAutoCreatePodCustomCommand(t *testing.T) {
 	defer cleanup()
 
 	// Connect through the jump route - this should trigger pod creation
-	conn, err := net.DialTimeout("tcp", "localhost:19301", 90*time.Second)
-	if err != nil {
-		t.Fatalf("Failed to connect to jump tunnel (pod may not have been created): %v", err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(60 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	// Test that connection works
-	testData := []byte("Custom command pod test!\n")
-	if _, err := conn.Write(testData); err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	response := make([]byte, len(testData))
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	if string(response) != string(testData) {
-		t.Errorf("Response = %q, want %q", string(response), string(testData))
+	if err := echoRoundTrip(19301, "Custom command pod test!\n"); err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify the pod was created with the custom command
-	verifyCmd := exec.Command("kubectl", "get", "pod", podName,
-		"-n", namespace,
-		"-o", "jsonpath={.spec.containers[0].command}")
-	output, err := verifyCmd.Output()
-	if err != nil {
-		t.Fatalf("Failed to verify pod command: %v", err)
-	}
+	output := podField(t, podName, "{.spec.containers[0].command}")
 
 	// The command should contain "tail" (our custom command)
-	if !strings.Contains(string(output), "tail") {
-		t.Errorf("Pod command = %q, expected to contain 'tail'", string(output))
+	if !strings.Contains(output, "tail") {
+		t.Errorf("Pod command = %q, expected to contain 'tail'", output)
 	}
 
-	t.Logf("Successfully verified auto-created pod %s/%s with custom command: %s", namespace, podName, string(output))
+	t.Logf("Successfully verified auto-created pod %s/%s with custom command: %s", testNamespace, podName, output)
 }
 
 // TestJumpNetcatFallback tests that nc fallback works when socat is not available
@@ -1946,13 +1633,12 @@ func TestJumpAutoCreatePodCustomCommand(t *testing.T) {
 func TestJumpNetcatFallback(t *testing.T) {
 	t.Log("Testing nc fallback via nc-only-bastion (busybox without socat)")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19302: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaPod:     "nc-only-bastion", // Busybox pod with nc but no socat
-			TargetHost: "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Pod: "nc-only-bastion"}, // Busybox pod with nc but no socat
+			Target:    tcpTarget,
 		},
 	})
 
@@ -1970,13 +1656,12 @@ func TestJumpNetcatFallback(t *testing.T) {
 func TestJumpTargetUnreachable(t *testing.T) {
 	t.Log("Testing error handling when jump target DNS fails")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19303: {
-			Context:    getTestContext(),
-			Namespace:  "autotunnel-test",
-			ViaService: "bastion-jump",
-			TargetHost: "nonexistent.invalid.local", // This DNS lookup will fail
-			TargetPort: 3306,
+			Context:   getTestContext(),
+			Namespace: "autotunnel-test",
+			Via:       config.ViaConfig{Service: "bastion-jump"},
+			Target:    config.TargetConfig{Host: "nonexistent.invalid.local", Port: 3306}, // This DNS lookup will fail
 		},
 	})
 
@@ -2026,39 +1711,20 @@ func TestJumpPodReadyTimeout(t *testing.T) {
 	}
 
 	podName := "autotunnel-timeout-test"
-	namespace := "autotunnel-test"
 	podReadyTimeout := 10 * time.Second // Short timeout for CI
 
-	// Clean up any existing pod from previous test runs
-	cleanupPod := func() {
-		cmd := exec.Command("kubectl", "delete", "pod", podName,
-			"-n", namespace,
-			"--ignore-not-found=true",
-			"--grace-period=0",
-			"--force")
-		_ = cmd.Run()
-		time.Sleep(2 * time.Second)
-	}
-
-	cleanupPod()
-	t.Cleanup(cleanupPod)
-
-	// Verify pod doesn't exist before test
-	checkCmd := exec.Command("kubectl", "get", "pod", podName, "-n", namespace)
-	if err := checkCmd.Run(); err == nil {
-		t.Fatalf("Pod %s/%s should not exist before test", namespace, podName)
-	}
+	deletePod(t, podName)
 
 	// Create config with auto-create but invalid image that will never start
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]jumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
 		19304: {
-			Context:       getTestContext(),
-			Namespace:     namespace,
-			ViaPod:        podName,
-			CreateImage:   "invalid-registry.example.com/nonexistent:v999", // Image that won't exist
-			CreateTimeout: podReadyTimeout,
-			TargetHost:    "tcp-target.autotunnel-test.svc.cluster.local",
-			TargetPort:    3306,
+			Context:   getTestContext(),
+			Namespace: testNamespace,
+			Via: config.ViaConfig{
+				Pod:    podName,
+				Create: &config.CreateConfig{Image: "invalid-registry.example.com/nonexistent:v999", Timeout: podReadyTimeout}, // Image that won't exist
+			},
+			Target: tcpTarget,
 		},
 	})
 
@@ -2088,7 +1754,7 @@ func TestJumpPodReadyTimeout(t *testing.T) {
 	if _, err := conn.Write(testData); err != nil {
 		elapsed := time.Since(startTime)
 		t.Logf("Write failed as expected after %v: %v", elapsed, err)
-		verifyPodState(t, podName, namespace)
+		verifyPodState(t, podName)
 		return
 	}
 
@@ -2104,50 +1770,19 @@ func TestJumpPodReadyTimeout(t *testing.T) {
 		t.Errorf("Unexpectedly received data from unreachable pod: %q", string(response))
 	}
 
-	verifyPodState(t, podName, namespace)
+	verifyPodState(t, podName)
 }
 
 // TestConfigHotReload tests that config file changes are automatically detected and applied
 func TestConfigHotReload(t *testing.T) {
 	t.Log("Testing config hot-reload: adding nginx2.localhost route dynamically")
 
-	kubeconfig := os.Getenv("KUBECONFIG")
-	if kubeconfig == "" {
-		kubeconfig = filepath.Join(os.Getenv("HOME"), ".kube", "config")
-	}
-
-	// Create initial config with auto_reload_config enabled
 	// Use nginx service for both routes (just different hostnames) to ensure backend works
-	initialConfig := fmt.Sprintf(`apiVersion: autotunnel/v1
-verbose: true
-auto_reload_config: true
-http:
-  listen: ":18989"
-  idle_timeout: %s
-  k8s:
-    kubeconfig: %s
-    routes:
-      nginx.localhost:
-        context: %s
-        namespace: autotunnel-test
-        service: nginx
-        port: 80
-`, idleTimeout, kubeconfig, getTestContext())
-
-	// Write initial config to temp file
-	tmpFile, err := os.CreateTemp("", "autotunnel-hotreload-*.yaml")
-	if err != nil {
-		t.Fatalf("Failed to create temp config: %v", err)
-	}
-	configPath := tmpFile.Name()
-	t.Cleanup(func() {
-		os.Remove(configPath)
-	})
-
-	if _, err := tmpFile.WriteString(initialConfig); err != nil {
-		t.Fatalf("Failed to write initial config: %v", err)
-	}
-	tmpFile.Close()
+	nginx := serviceConfig{Context: getTestContext(), Namespace: testNamespace, Service: "nginx", Port: 80}
+	cfg := testConfig(map[string]serviceConfig{"nginx.localhost": nginx}, nil, nil)
+	cfg.AutoReloadConfig = new(true)
+	configPath := filepath.Join(t.TempDir(), "autotunnel.yaml")
+	saveConfig(t, configPath, cfg)
 
 	// Start autotunnel with hot-reload enabled
 	cleanup := startOPF(t, configPath)
@@ -2155,107 +1790,44 @@ http:
 
 	// Test 1: Request to initial route (nginx) should work
 	t.Run("initial route works", func(t *testing.T) {
-		req, _ := http.NewRequest("GET", "http://"+proxyAddr+"/", nil)
-		req.Host = "nginx.localhost"
-
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Initial route request failed: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Expected 200, got %d", resp.StatusCode)
+		if status, _ := get(t, "nginx.localhost"); status != http.StatusOK {
+			t.Errorf("Expected 200, got %d", status)
 		}
 	})
 
 	// Test 2: Request to non-existent route (nginx2) should fail with 502
 	t.Run("new route not yet configured", func(t *testing.T) {
-		req, _ := http.NewRequest("GET", "http://"+proxyAddr+"/", nil)
-		req.Host = "nginx2.localhost"
-
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusBadGateway {
-			t.Errorf("Expected 502 for unconfigured route, got %d", resp.StatusCode)
+		if status, _ := get(t, "nginx2.localhost"); status != http.StatusBadGateway {
+			t.Errorf("Expected 502 for unconfigured route, got %d", status)
 		}
 	})
 
 	// Update config to add a new route (same nginx service, different hostname)
-	updatedConfig := fmt.Sprintf(`apiVersion: autotunnel/v1
-verbose: true
-auto_reload_config: true
-http:
-  listen: ":18989"
-  idle_timeout: %s
-  k8s:
-    kubeconfig: %s
-    routes:
-      nginx.localhost:
-        context: %s
-        namespace: autotunnel-test
-        service: nginx
-        port: 80
-      nginx2.localhost:
-        context: %s
-        namespace: autotunnel-test
-        service: nginx
-        port: 80
-`, idleTimeout, kubeconfig, getTestContext(), getTestContext())
-
-	// Write updated config
-	if err := os.WriteFile(configPath, []byte(updatedConfig), 0644); err != nil {
-		t.Fatalf("Failed to write updated config: %v", err)
-	}
+	cfg.HTTP.K8s.Routes["nginx2.localhost"] = nginx
+	saveConfig(t, configPath, cfg)
 
 	// Wait for hot-reload to detect the change (debounce is 500ms, plus some buffer)
 	time.Sleep(2 * time.Second)
 
 	// Test 3: Request to new route (nginx2) should now work after reload
 	t.Run("new route works after reload", func(t *testing.T) {
-		req, _ := http.NewRequest("GET", "http://"+proxyAddr+"/", nil)
-		req.Host = "nginx2.localhost"
-
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("New route request failed after reload: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Expected 200 for new route after reload, got %d", resp.StatusCode)
+		if status, _ := get(t, "nginx2.localhost"); status != http.StatusOK {
+			t.Errorf("Expected 200 for new route after reload, got %d", status)
 		}
 	})
 
 	// Test 4: Original route (nginx) should still work
 	t.Run("original route still works after reload", func(t *testing.T) {
-		req, _ := http.NewRequest("GET", "http://"+proxyAddr+"/", nil)
-		req.Host = "nginx.localhost"
-
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Original route request failed after reload: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Expected 200 for original route after reload, got %d", resp.StatusCode)
+		if status, _ := get(t, "nginx.localhost"); status != http.StatusOK {
+			t.Errorf("Expected 200 for original route after reload, got %d", status)
 		}
 	})
 }
 
 // verifyPodState checks and logs the state of the test pod
-func verifyPodState(t *testing.T, podName, namespace string) {
+func verifyPodState(t *testing.T, podName string) {
 	t.Helper()
-	checkPodCmd := exec.Command("kubectl", "get", "pod", podName, "-n", namespace, "-o", "jsonpath={.status.phase}")
+	checkPodCmd := exec.Command("kubectl", "get", "pod", podName, "-n", testNamespace, "-o", "jsonpath={.status.phase}")
 	output, checkErr := checkPodCmd.Output()
 	if checkErr == nil {
 		t.Logf("Pod exists in state: %s (will be cleaned up)", string(output))
