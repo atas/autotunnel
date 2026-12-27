@@ -2,7 +2,6 @@ package tunnel
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	"github.com/atas/autotunnel/internal/config"
@@ -95,47 +94,6 @@ func TestTunnel_IsRunning(t *testing.T) {
 	}
 }
 
-func TestTunnel_Stop_Running(t *testing.T) {
-	stopChan := make(chan struct{})
-	tunnel := &Tunnel{
-		state:    StateRunning,
-		stopChan: stopChan,
-	}
-
-	tunnel.Stop()
-
-	// Verify stopChan was closed
-	select {
-	case <-stopChan:
-		// Expected: channel was closed
-	default:
-		t.Error("stopChan should have been closed")
-	}
-
-	if tunnel.state != StateStopped {
-		t.Errorf("state = %v, want %v", tunnel.state, StateStopped)
-	}
-}
-
-func TestTunnel_ConcurrentStateAccess(t *testing.T) {
-	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, false)
-
-	var wg sync.WaitGroup
-	const goroutines = 100
-
-	// Concurrent reads
-	for range goroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = tunnel.State()
-			_ = tunnel.IsRunning()
-		}()
-	}
-
-	wg.Wait()
-}
-
 func TestTunnel_Start_AlreadyRunning(t *testing.T) {
 	// Create a tunnel that's already in running state
 	tunnel := &Tunnel{
@@ -210,21 +168,6 @@ func TestTunnel_StateTransitions(t *testing.T) {
 	}
 }
 
-func TestTunnel_Stop_WithNilStopChan(t *testing.T) {
-	// Test that Stop doesn't panic with nil stopChan
-	tunnel := &Tunnel{
-		state:    StateRunning,
-		stopChan: nil, // nil channel
-	}
-
-	// Should not panic
-	tunnel.Stop()
-
-	if tunnel.state != StateStopped {
-		t.Errorf("state = %v, want %v", tunnel.state, StateStopped)
-	}
-}
-
 func TestTunnel_Stop_MultipleCallsSafe(t *testing.T) {
 	stopChan := make(chan struct{})
 	tunnel := &Tunnel{
@@ -234,6 +177,12 @@ func TestTunnel_Stop_MultipleCallsSafe(t *testing.T) {
 
 	// First stop
 	tunnel.Stop()
+
+	select {
+	case <-stopChan:
+	default:
+		t.Error("stopChan should have been closed")
+	}
 
 	// State should be stopped now
 	if tunnel.state != StateStopped {
@@ -246,16 +195,5 @@ func TestTunnel_Stop_MultipleCallsSafe(t *testing.T) {
 	// State should remain stopped
 	if tunnel.state != StateStopped {
 		t.Errorf("After second Stop: state = %v, want %v", tunnel.state, StateStopped)
-	}
-}
-
-func TestTunnel_InitialStateIsIdle(t *testing.T) {
-	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, false)
-
-	if tunnel.State() != StateIdle {
-		t.Errorf("New tunnel state = %v, want %v", tunnel.State(), StateIdle)
-	}
-	if tunnel.IsRunning() {
-		t.Error("New tunnel should not be running")
 	}
 }

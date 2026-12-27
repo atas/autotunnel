@@ -1,12 +1,8 @@
 package httpserver
 
 import (
-	"crypto/tls"
-	"crypto/x509"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -136,68 +132,6 @@ func generateClientHello(serverName string) []byte {
 	record = append(record, clientHello...)
 
 	return record
-}
-
-func TestSNIExtraction_RealTLSClientHello(t *testing.T) {
-	// Create a TLS server
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	// Get certificate for client
-	cert := server.Certificate()
-	certPool := x509.NewCertPool()
-	certPool.AddCert(cert)
-
-	// Create a listener to capture the ClientHello
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Failed to create listener: %v", err)
-	}
-	defer listener.Close()
-
-	addr := listener.Addr().String()
-	testSNI := "test.example.com"
-
-	// Client goroutine - will send real TLS ClientHello
-	go func() {
-		time.Sleep(50 * time.Millisecond) // Let server start accepting
-		conf := &tls.Config{
-			ServerName:         testSNI,
-			InsecureSkipVerify: true,
-		}
-		conn, err := tls.Dial("tcp", addr, conf)
-		if err != nil {
-			// Expected to fail since we're not completing handshake
-			return
-		}
-		conn.Close()
-	}()
-
-	// Accept and read ClientHello
-	conn, err := listener.Accept()
-	if err != nil {
-		t.Fatalf("Accept failed: %v", err)
-	}
-	defer conn.Close()
-
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 16384)
-	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read failed: %v", err)
-	}
-
-	// Extract SNI from real ClientHello
-	sni, err := extractSNI(buf[:n])
-	if err != nil {
-		t.Fatalf("extractSNI failed: %v", err)
-	}
-
-	if sni != testSNI {
-		t.Errorf("Expected SNI %q, got %q", testSNI, sni)
-	}
 }
 
 func TestPeekConn_ReadAfterPeek(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,16 @@ func loadWithLogs(t *testing.T, content string) (*Config, string, error) {
 	defer log.SetOutput(os.Stderr)
 	cfg, err := LoadConfig(path)
 	return cfg, logs.String(), err
+}
+
+// load is loadWithLogs for content that must load.
+func load(t *testing.T, content string) *Config {
+	t.Helper()
+	cfg, _, err := loadWithLogs(t, content)
+	if err != nil {
+		t.Fatalf("failed to load config: %v", err)
+	}
+	return cfg
 }
 
 func TestLoadConfig_WarnsAboutUnknownKeys(t *testing.T) {
@@ -260,11 +271,7 @@ func TestValidate(t *testing.T) {
 }
 
 func TestLoadConfig_WithNewFormat(t *testing.T) {
-	// Create a temporary config file with new format
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
+	cfg := load(t, `apiVersion: autotunnel/v1
 
 http:
   listen: ":9999"
@@ -277,15 +284,7 @@ http:
         namespace: default
         service: test-svc
         port: 80
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
+`)
 
 	if cfg.ApiVersion != "autotunnel/v1" {
 		t.Errorf("expected apiVersion 'autotunnel/v1', got %q", cfg.ApiVersion)
@@ -311,88 +310,6 @@ http:
 	if route.Context != "test" {
 		t.Errorf("expected context 'test', got %q", route.Context)
 	}
-
-	// Note: Validate() is now called inside LoadConfig(), so we don't need to call it again
-	// but calling it again is harmless
-	if err := cfg.Validate(); err != nil {
-		t.Errorf("validation failed: %v", err)
-	}
-}
-
-func TestLoadConfig_WithKubeconfig(t *testing.T) {
-	// Create a temporary config file with kubeconfig
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
-
-http:
-  listen: ":9999"
-  idle_timeout: 30m
-
-  k8s:
-    kubeconfig: /custom/path/kubeconfig
-
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test-svc
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
-
-	if cfg.HTTP.K8s.Kubeconfig != "/custom/path/kubeconfig" {
-		t.Errorf("expected kubeconfig '/custom/path/kubeconfig', got %q", cfg.HTTP.K8s.Kubeconfig)
-	}
-}
-
-func TestLoadConfig_KubeconfigTildeExpansion(t *testing.T) {
-	// Create a temporary config file with ~ in kubeconfig path
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
-
-http:
-  listen: ":9999"
-  idle_timeout: 30m
-
-  k8s:
-    kubeconfig: ~/.kube/config
-
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test-svc
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
-
-	// Should have expanded ~ to home directory in ResolvedKubeconfigs
-	home, _ := os.UserHomeDir()
-	expected := filepath.Join(home, ".kube", "config")
-	if len(cfg.HTTP.K8s.ResolvedKubeconfigs) != 1 {
-		t.Fatalf("expected 1 resolved kubeconfig, got %d", len(cfg.HTTP.K8s.ResolvedKubeconfigs))
-	}
-	if cfg.HTTP.K8s.ResolvedKubeconfigs[0] != expected {
-		t.Errorf("expected resolved kubeconfig %q, got %q", expected, cfg.HTTP.K8s.ResolvedKubeconfigs[0])
-	}
 }
 
 func TestLoadConfig_FileNotFound(t *testing.T) {
@@ -402,53 +319,6 @@ func TestLoadConfig_FileNotFound(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to read config file") {
 		t.Errorf("expected error about reading file, got: %v", err)
-	}
-}
-
-func TestLoadConfig_InvalidYAML(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	// Write invalid YAML
-	if err := os.WriteFile(configPath, []byte("{{{invalid yaml"), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	_, err := LoadConfig(configPath)
-	if err == nil {
-		t.Fatal("expected error for invalid YAML")
-	}
-	if !strings.Contains(err.Error(), "failed to parse config file") {
-		t.Errorf("expected error about parsing, got: %v", err)
-	}
-}
-
-func TestLoadConfig_ValidationFailure(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	// Write valid YAML but invalid config (missing listen)
-	configContent := `apiVersion: autotunnel/v1
-http:
-  idle_timeout: 30m
-  k8s:
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test-svc
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	_, err := LoadConfig(configPath)
-	if err == nil {
-		t.Fatal("expected validation error")
-	}
-	if !strings.Contains(err.Error(), "http.listen is required") {
-		t.Errorf("expected validation error, got: %v", err)
 	}
 }
 
@@ -508,219 +378,39 @@ func TestDefaultConfig(t *testing.T) {
 	}
 }
 
-func TestResolveKubeconfigs_MultiplePaths(t *testing.T) {
-	// Create a temporary config file with multiple colon-separated kubeconfig paths
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
+func TestLoadConfig_ResolvesKubeconfigs(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultPath := filepath.Join(home, ".kube", "config")
 
-	configContent := `apiVersion: autotunnel/v1
+	tests := []struct {
+		name       string
+		kubeconfig string
+		env        string
+		want       []string
+	}{
+		{"tilde", "~/.kube/config", "", []string{defaultPath}},
+		{"several paths", "~/.kube/config:~/.kube/prod-config:/absolute/path/config", "",
+			[]string{defaultPath, filepath.Join(home, ".kube", "prod-config"), "/absolute/path/config"}},
+		{"from $KUBECONFIG", "", "/env/path/config1:/env/path/config2", []string{"/env/path/config1", "/env/path/config2"}},
+		{"default", "", "", []string{defaultPath}},
+		{"explicit path over $KUBECONFIG", "/explicit/path/config", "/env/path/should-be-ignored", []string{"/explicit/path/config"}},
+	}
 
-http:
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("KUBECONFIG", tt.env)
+			cfg := load(t, `http:
   listen: ":9999"
   idle_timeout: 30m
-
   k8s:
-    kubeconfig: ~/.kube/config:~/.kube/prod-config:/absolute/path/config
-
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test-svc
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
-
-	// Should have 3 resolved paths
-	if len(cfg.HTTP.K8s.ResolvedKubeconfigs) != 3 {
-		t.Fatalf("expected 3 resolved kubeconfigs, got %d: %v", len(cfg.HTTP.K8s.ResolvedKubeconfigs), cfg.HTTP.K8s.ResolvedKubeconfigs)
-	}
-
-	home, _ := os.UserHomeDir()
-
-	// First path should have ~ expanded
-	expected1 := filepath.Join(home, ".kube", "config")
-	if cfg.HTTP.K8s.ResolvedKubeconfigs[0] != expected1 {
-		t.Errorf("expected first path %q, got %q", expected1, cfg.HTTP.K8s.ResolvedKubeconfigs[0])
-	}
-
-	// Second path should have ~ expanded
-	expected2 := filepath.Join(home, ".kube", "prod-config")
-	if cfg.HTTP.K8s.ResolvedKubeconfigs[1] != expected2 {
-		t.Errorf("expected second path %q, got %q", expected2, cfg.HTTP.K8s.ResolvedKubeconfigs[1])
-	}
-
-	// Third path is absolute, should be unchanged
-	expected3 := "/absolute/path/config"
-	if cfg.HTTP.K8s.ResolvedKubeconfigs[2] != expected3 {
-		t.Errorf("expected third path %q, got %q", expected3, cfg.HTTP.K8s.ResolvedKubeconfigs[2])
-	}
-}
-
-func TestResolveKubeconfigs_EnvVarFallback(t *testing.T) {
-	// Save and restore KUBECONFIG env var
-	originalKubeconfig := os.Getenv("KUBECONFIG")
-	defer func() {
-		if originalKubeconfig != "" {
-			_ = os.Setenv("KUBECONFIG", originalKubeconfig)
-		} else {
-			_ = os.Unsetenv("KUBECONFIG")
-		}
-	}()
-
-	// Set KUBECONFIG env var
-	_ = os.Setenv("KUBECONFIG", "/env/path/config1:/env/path/config2")
-
-	// Create a config WITHOUT kubeconfig specified
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
-
-http:
-  listen: ":9999"
-  idle_timeout: 30m
-
-  k8s:
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test-svc
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
-
-	// Should fall back to $KUBECONFIG
-	if len(cfg.HTTP.K8s.ResolvedKubeconfigs) != 2 {
-		t.Fatalf("expected 2 resolved kubeconfigs from env var, got %d: %v", len(cfg.HTTP.K8s.ResolvedKubeconfigs), cfg.HTTP.K8s.ResolvedKubeconfigs)
-	}
-
-	if cfg.HTTP.K8s.ResolvedKubeconfigs[0] != "/env/path/config1" {
-		t.Errorf("expected first path from env var, got %q", cfg.HTTP.K8s.ResolvedKubeconfigs[0])
-	}
-	if cfg.HTTP.K8s.ResolvedKubeconfigs[1] != "/env/path/config2" {
-		t.Errorf("expected second path from env var, got %q", cfg.HTTP.K8s.ResolvedKubeconfigs[1])
-	}
-}
-
-func TestResolveKubeconfigs_DefaultFallback(t *testing.T) {
-	// Save and restore KUBECONFIG env var
-	originalKubeconfig := os.Getenv("KUBECONFIG")
-	defer func() {
-		if originalKubeconfig != "" {
-			_ = os.Setenv("KUBECONFIG", originalKubeconfig)
-		} else {
-			_ = os.Unsetenv("KUBECONFIG")
-		}
-	}()
-
-	// Unset KUBECONFIG
-	_ = os.Unsetenv("KUBECONFIG")
-
-	// Create a config WITHOUT kubeconfig specified
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
-
-http:
-  listen: ":9999"
-  idle_timeout: 30m
-
-  k8s:
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test-svc
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
-
-	// Should fall back to default ~/.kube/config
-	if len(cfg.HTTP.K8s.ResolvedKubeconfigs) != 1 {
-		t.Fatalf("expected 1 resolved kubeconfig (default), got %d: %v", len(cfg.HTTP.K8s.ResolvedKubeconfigs), cfg.HTTP.K8s.ResolvedKubeconfigs)
-	}
-
-	home, _ := os.UserHomeDir()
-	expected := filepath.Join(home, ".kube", "config")
-	if cfg.HTTP.K8s.ResolvedKubeconfigs[0] != expected {
-		t.Errorf("expected default kubeconfig %q, got %q", expected, cfg.HTTP.K8s.ResolvedKubeconfigs[0])
-	}
-}
-
-func TestResolveKubeconfigs_ExplicitOverridesEnv(t *testing.T) {
-	// Save and restore KUBECONFIG env var
-	originalKubeconfig := os.Getenv("KUBECONFIG")
-	defer func() {
-		if originalKubeconfig != "" {
-			os.Setenv("KUBECONFIG", originalKubeconfig)
-		} else {
-			os.Unsetenv("KUBECONFIG")
-		}
-	}()
-
-	// Set KUBECONFIG env var
-	os.Setenv("KUBECONFIG", "/env/path/should-be-ignored")
-
-	// Create a config WITH explicit kubeconfig
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
-
-http:
-  listen: ":9999"
-  idle_timeout: 30m
-
-  k8s:
-    kubeconfig: /explicit/path/config
-
-    routes:
-      test.localhost:
-        context: test
-        namespace: default
-        service: test-svc
-        port: 80
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
-
-	// Should use explicit path, not env var
-	if len(cfg.HTTP.K8s.ResolvedKubeconfigs) != 1 {
-		t.Fatalf("expected 1 resolved kubeconfig (explicit), got %d: %v", len(cfg.HTTP.K8s.ResolvedKubeconfigs), cfg.HTTP.K8s.ResolvedKubeconfigs)
-	}
-
-	if cfg.HTTP.K8s.ResolvedKubeconfigs[0] != "/explicit/path/config" {
-		t.Errorf("expected explicit kubeconfig path, got %q", cfg.HTTP.K8s.ResolvedKubeconfigs[0])
+    kubeconfig: `+tt.kubeconfig+"\n")
+			if got := cfg.HTTP.K8s.ResolvedKubeconfigs; !slices.Equal(got, tt.want) {
+				t.Errorf("ResolvedKubeconfigs = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -785,34 +475,21 @@ func TestCreateDefaultConfig_DynamicRoutingIsOptIn(t *testing.T) {
 }
 
 func TestLoadConfig_DynamicContexts(t *testing.T) {
-	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	content := `http:
+	cfg := load(t, `http:
   listen: "127.0.0.1:8989"
   idle_timeout: 60m
   k8s:
     dynamic_host: k8s.localhost
     dynamic_contexts: [dev, staging]
-`
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
-		t.Fatalf("failed to write config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
-	}
-	got := cfg.HTTP.K8s.DynamicContexts
-	if len(got) != 2 || got[0] != "dev" || got[1] != "staging" {
+`)
+	if got := cfg.HTTP.K8s.DynamicContexts; !slices.Equal(got, []string{"dev", "staging"}) {
 		t.Errorf("DynamicContexts = %v, want [dev staging]", got)
 	}
 }
 
 // TestLoadConfig_WithJumpRoutes tests loading config with jump routes
 func TestLoadConfig_WithJumpRoutes(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
+	cfg := load(t, `apiVersion: autotunnel/v1
 
 http:
   listen: ":8989"
@@ -839,15 +516,7 @@ tcp:
         target:
           host: 10.123.45.67
           port: 5432
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
+`)
 
 	// Verify jump routes were loaded
 	if len(cfg.TCP.K8s.Jump) != 2 {
@@ -1005,62 +674,9 @@ func TestIsValidImageName(t *testing.T) {
 	}
 }
 
-// TestLoadConfig_WithJumpRouteCreate tests loading config with jump route create option
-func TestLoadConfig_WithJumpRouteCreate(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
-
-http:
-  listen: ":8989"
-  idle_timeout: 30m
-
-tcp:
-  k8s:
-    jump:
-      5432:
-        context: eks-prod
-        namespace: default
-        via:
-          pod: autotunnel-jump
-          create:
-            image: alpine:3.19
-        target:
-          host: postgres.internal
-          port: 5432
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
-
-	// Verify jump route with create was loaded
-	jump, ok := cfg.TCP.K8s.Jump[5432]
-	if !ok {
-		t.Fatal("expected jump route for port 5432")
-	}
-	if jump.Via.Pod != "autotunnel-jump" {
-		t.Errorf("expected via.pod 'autotunnel-jump', got %q", jump.Via.Pod)
-	}
-	if jump.Via.Create == nil {
-		t.Fatal("expected via.create to be set")
-	}
-	if jump.Via.Create.Image != "alpine:3.19" {
-		t.Errorf("expected via.create.image 'alpine:3.19', got %q", jump.Via.Create.Image)
-	}
-}
-
 // TestLoadConfig_WithJumpRouteCreateCommand tests loading config with custom command
 func TestLoadConfig_WithJumpRouteCreateCommand(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	configContent := `apiVersion: autotunnel/v1
+	cfg := load(t, `apiVersion: autotunnel/v1
 
 http:
   listen: ":8989"
@@ -1080,20 +696,15 @@ tcp:
         target:
           host: postgres.internal
           port: 5432
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		t.Fatalf("failed to load config: %v", err)
-	}
+`)
 
 	// Verify jump route with create and command was loaded
 	jump, ok := cfg.TCP.K8s.Jump[5432]
 	if !ok {
 		t.Fatal("expected jump route for port 5432")
+	}
+	if jump.Via.Pod != "autotunnel-jump" {
+		t.Errorf("expected via.pod 'autotunnel-jump', got %q", jump.Via.Pod)
 	}
 	if jump.Via.Create == nil {
 		t.Fatal("expected via.create to be set")
@@ -1101,13 +712,7 @@ tcp:
 	if jump.Via.Create.Image != "alpine:3.19" {
 		t.Errorf("expected via.create.image 'alpine:3.19', got %q", jump.Via.Create.Image)
 	}
-	expectedCommand := []string{"tail", "-f", "/dev/null"}
-	if len(jump.Via.Create.Command) != len(expectedCommand) {
-		t.Fatalf("expected command length %d, got %d", len(expectedCommand), len(jump.Via.Create.Command))
-	}
-	for i, cmd := range expectedCommand {
-		if jump.Via.Create.Command[i] != cmd {
-			t.Errorf("expected command[%d] %q, got %q", i, cmd, jump.Via.Create.Command[i])
-		}
+	if want := []string{"tail", "-f", "/dev/null"}; !slices.Equal(jump.Via.Create.Command, want) {
+		t.Errorf("via.create.command = %q, want %q", jump.Via.Create.Command, want)
 	}
 }

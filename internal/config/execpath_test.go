@@ -35,12 +35,8 @@ func TestDefaultExecPaths(t *testing.T) {
 }
 
 func TestExpandExecPath(t *testing.T) {
-	// Save and restore PATH
-	originalPath := os.Getenv("PATH")
-	defer os.Setenv("PATH", originalPath)
-
 	// Set a minimal PATH
-	os.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("PATH", "/usr/bin:/bin")
 
 	// Create a temp directory to use as a "valid" path
 	tmpDir := t.TempDir()
@@ -85,14 +81,11 @@ func TestExpandTilde(t *testing.T) {
 }
 
 func TestExpandExecPath_NoDuplicates(t *testing.T) {
-	originalPath := os.Getenv("PATH")
-	defer os.Setenv("PATH", originalPath)
-
 	// Create a temp directory
 	tmpDir := t.TempDir()
 
 	// Set PATH with tmpDir already present
-	os.Setenv("PATH", tmpDir+":/usr/bin")
+	t.Setenv("PATH", tmpDir+":/usr/bin")
 
 	ExpandExecPath([]string{tmpDir})
 
@@ -104,10 +97,7 @@ func TestExpandExecPath_NoDuplicates(t *testing.T) {
 }
 
 func TestExpandExecPath_SkipsNonExistent(t *testing.T) {
-	originalPath := os.Getenv("PATH")
-	defer os.Setenv("PATH", originalPath)
-
-	os.Setenv("PATH", "/usr/bin")
+	t.Setenv("PATH", "/usr/bin")
 
 	// Try to add a path that doesn't exist
 	ExpandExecPath([]string{"/this/path/does/not/exist/xyz123"})
@@ -119,10 +109,7 @@ func TestExpandExecPath_SkipsNonExistent(t *testing.T) {
 }
 
 func TestExpandExecPath_EmptyInput(t *testing.T) {
-	originalPath := os.Getenv("PATH")
-	defer os.Setenv("PATH", originalPath)
-
-	os.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("PATH", "/usr/bin:/bin")
 
 	// Call with empty additional paths - should still add default paths if they exist
 	ExpandExecPath(nil)

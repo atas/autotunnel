@@ -66,26 +66,6 @@ func TestTunnel_ConcurrentAcquireRelease(t *testing.T) {
 	}
 }
 
-func TestTunnel_ConcurrentLocalPortAccess(t *testing.T) {
-	tunnel := &Tunnel{localPort: 8080}
-
-	var wg sync.WaitGroup
-	const goroutines = 100
-
-	for range goroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			port := tunnel.LocalPort()
-			if port != 8080 {
-				t.Errorf("LocalPort() = %d, want 8080", port)
-			}
-		}()
-	}
-
-	wg.Wait()
-}
-
 func TestTunnel_MarkFailed_FromRunning(t *testing.T) {
 	stopChan := make(chan struct{})
 	tun := &Tunnel{
