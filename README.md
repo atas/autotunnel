@@ -67,6 +67,9 @@ brew services list                  # Check status
 <summary><strong>Linux (systemd)</strong></summary>
 
 ```bash
+# Install the binary where the service file expects it
+install -D autotunnel ~/.local/bin/autotunnel
+
 # Copy the service file (included in release archives)
 mkdir -p ~/.config/systemd/user
 cp autotunnel.service ~/.config/systemd/user/
@@ -129,7 +132,7 @@ http:
 
    k8s:
       # Path(s) to kubeconfig. Supports colon-separated paths like $KUBECONFIG.
-      # Defaults to ~/.kube/config. Run `echo $KUBECONFIG` to see your value.
+      # Defaults to $KUBECONFIG if set (a service usually does not see it), then ~/.kube/config.
       # kubeconfig: ~/.kube/config:~/.kube/prod-config
 
       # Dynamic routing: access any K8s service or pod without pre-configuring routes
@@ -264,7 +267,7 @@ http:
 
   k8s:
     # Path(s) to kubeconfig. Supports colon-separated paths like $KUBECONFIG.
-    # Defaults to ~/.kube/config. Run `echo $KUBECONFIG` to see your value.
+    # Defaults to $KUBECONFIG if set (a service usually does not see it), then ~/.kube/config.
     # kubeconfig: ~/.kube/config:~/.kube/prod-config
 
     routes:
@@ -371,7 +374,7 @@ Set under `http.k8s`. Dynamic routing stays off until `dynamic_host` is set; rea
 
 | Field              | Description                                                                                           |
 | ------------------ | ----------------------------------------------------------------------------------------------------- |
-| `dynamic_host`     | Hostname suffix that turns on dynamic routing, e.g. `k8s.localhost`                                   |
+| `dynamic_host`     | Hostname suffix that turns on dynamic routing, e.g. `k8s.localhost`. Case-insensitive                 |
 | `dynamic_contexts` | Optional list of kubeconfig contexts dynamic routing may use, matched exactly. Empty means any context |
 
 A dynamic hostname must use valid Kubernetes names in lowercase and a plain port number: `nginx-080` is not an alias for `nginx-80`.
@@ -380,7 +383,7 @@ An `http://` request to a dynamic hostname always reaches the target over plain 
 
 ### TCP Route Options
 
-Direct port-forward to K8s services/pods. Each route requires either `service` or `pod`:
+Direct port-forward to K8s services/pods. TCP and jump routes listen on `127.0.0.1` and, if it is available, `[::1]`. Each route requires either `service` or `pod`:
 
 | Field       | Description                               |
 | ----------- | ----------------------------------------- |
@@ -408,6 +411,7 @@ Connect to VPC-internal services through a jump pod. Requires `socat` or `nc` in
 | `via.pod`            | Direct jump pod name (mutually exclusive with `via.service`)            |
 | `via.container`      | Container name (optional, for multi-container pods)                     |
 | `via.create.image`   | Image for auto-creating jump pod (requires `via.pod`)                   |
+| `via.create.command` | Idle command of the pod (default: `["sleep", "infinity"]`)              |
 | `via.create.timeout` | Pod readiness timeout (default: 60s)                                    |
 | `target.host`        | Target hostname or IP (e.g., RDS endpoint)                              |
 | `target.port`        | Target port                                                             |
@@ -461,9 +465,11 @@ For custom hostnames, add entries to `/etc/hosts`:
 
 ## Security Note
 
-**autotunnel has no authentication.** Any process on your machine and any web page in your browser that can reach the listen port acts with your kubeconfig credentials. RBAC does not limit this, because your RBAC access is exactly what is being lent out. Keep `http.listen` on a loopback address (autotunnel logs a warning when it is not), and use caution with contexts that reach production.
+**autotunnel has no authentication.** Any process on your machine and any web page in your browser that can reach the listen port acts with your kubeconfig credentials. RBAC does not limit this, because your RBAC access is exactly what is being lent out. Keep `http.listen` on a loopback address (autotunnel logs a warning when it is not), and use caution with contexts that reach production. `http.listen` binds exactly the address you give, so on a machine shared with other users, someone else can listen on `[::1]` on that port, which clients may try first for `*.localhost`.
 
 **Static routes** reach only what you listed, and you configured them deliberately. They get none of the checks below: a page can send them requests, the same exposure as a port opened by `kubectl port-forward`.
+
+**TCP and jump ports** pass raw bytes to the target with no checks, like a `kubectl port-forward` that is always on. Map HTTP services under `http.k8s.routes` instead, where the `Host` header must match a route, which also stops DNS rebinding.
 
 **Dynamic routing** is more exposed, because the hostname picks the context, namespace and target, so everything your credentials can reach is in play. It is off until you opt in, and limiting it to contexts you accept this for is recommended:
 

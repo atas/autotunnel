@@ -174,7 +174,7 @@ sequenceDiagram
 
     caller->>cfg: LoadConfig(path)
     cfg->>defaults: DefaultConfig()
-    defaults-->>cfg: *Config (with defaults)
+    defaults-->>cfg: *Config (empty base)
     cfg->>cfg: yaml.Unmarshal()
     cfg->>cfg: resolveKubeconfigs()
     cfg->>validate: cfg.Validate()
@@ -192,7 +192,7 @@ sequenceDiagram
 |------|---------|
 | `config.go` | `Config` struct, `LoadConfig()`, kubeconfig resolution |
 | `types.go` | The other struct definitions (`HTTPConfig`, `K8sRouteConfig`, etc.) |
-| `defaults.go` | `DefaultConfig()` with sensible defaults |
+| `defaults.go` | `DefaultConfig()`, the empty base the YAML is loaded into; `CreateDefaultConfig()` writes the first-run template |
 | `validate.go` | `Validate()` method, route validation |
 | `operations.go` | `HTTPRoute()` (case-insensitive lookup), `PrintRoutes()`, `ShouldAutoReload()`, helper methods |
 | `execpath.go` | `ExpandExecPath()` for systemd/launchd PATH issues |
@@ -231,12 +231,15 @@ sequenceDiagram
         mux->>http: ServeHTTP(w, r)
         http->>http: Create ReverseProxy
         http->>http: Set X-Forwarded-* headers
+        opt No response within 10s
+            http->>http: Open and close a new backend connection, so that a dead port-forward is noticed
+        end
     end
 ```
 
 | File | Purpose |
 |------|---------|
-| `server.go` | `Server` struct, `Start()`, `Shutdown()`, connection routing |
+| `server.go` | `Server` struct, `Listen()`, `Serve()`, `Shutdown()`, connection routing |
 | `mux_listener.go` | `peekConn` (peek without consuming), `muxListener` (routes HTTP vs TLS) |
 | `http_handler.go` | `ServeHTTP()` - reverse proxy with header injection |
 | `tls_passthrough.go` | `handleTLSConnection()`, `extractSNI()` - raw TCP forwarding |
@@ -258,17 +261,17 @@ sequenceDiagram
 
     srv->>srv: Start()
     loop For each configured port
-        srv->>srv: startListener(port, type)
-        srv->>port: net.Listen("tcp", addr)
+        srv->>srv: startListener(port, dest, handler)
+        srv->>port: net.Listen on 127.0.0.1, and on [::1] if available
     end
 
     port->>srv: Accept()
 
-    alt listenerTypeRoute
+    alt Direct route
         srv->>srv: handleConnection()
         srv->>srv: manager.GetOrCreateTCPTunnel()
         srv->>srv: io.Copy bidirectional
-    else listenerTypeJump
+    else Jump route
         srv->>srv: handleJumpConnection()
         srv->>jump: NewJumpHandler(route)
         jump->>jump: discoverJumpPod()
@@ -361,7 +364,7 @@ sequenceDiagram
 | File | Purpose |
 |------|---------|
 | `tunnel.go` | `Tunnel` struct, state machine, `Start()`/`Stop()`/`awaitReady()` |
-| `port_forward.go` | `discoverTargetPod()`, `createPortForwarder()`, `waitForReady()` - uses `k8sutil` for resolution |
+| `port_forward.go` | `startPortForward()`, `discoverTargetPod()`, `createPortForwarder()`, `waitForReady()` - uses `k8sutil` for resolution |
 | `operations.go` | `Touch()`, `Acquire()`, `Release()`, `IdleDuration()`, `LocalPort()`, `Scheme()`, accessor methods |
 
 ---
@@ -552,6 +555,8 @@ main.go
 ├── tcpserver       (depends on: config, tunnelmgr, k8sutil, netutil)
 └── watcher         (depends on: config only, signals main.go via ReloadChan)
 ```
+
+`testutil` has helpers shared by the tests of several packages. Only `_test.go` files import it.
 
 ## State Machines
 
