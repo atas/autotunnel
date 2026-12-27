@@ -30,51 +30,18 @@ func (c *peekConn) isTLS() (bool, error) {
 	return b[0] == 0x16, nil
 }
 
-// muxListener routes connections to either TLS passthrough or HTTP based on first byte
-type muxListener struct {
+// httpListener gives http.Server the connections that turned out not to be TLS.
+type httpListener struct {
 	net.Listener
-	httpConns chan net.Conn // unbuffered: a connection left in a buffer at shutdown would never be closed
-	done      chan struct{}
+	conns chan net.Conn   // unbuffered: a connection left in a buffer at shutdown would never be closed
+	done  <-chan struct{} // ends at Shutdown
 }
 
-func newMuxListener(addr string) (*muxListener, error) {
-	l, err := net.Listen("tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	return &muxListener{
-		Listener:  l,
-		httpConns: make(chan net.Conn),
-		done:      make(chan struct{}),
-	}, nil
-}
-
-func (m *muxListener) httpListener() net.Listener {
-	return &httpOnlyListener{mux: m}
-}
-
-func (m *muxListener) Close() error {
-	close(m.done)
-	return m.Listener.Close()
-}
-
-type httpOnlyListener struct {
-	mux *muxListener
-}
-
-func (h *httpOnlyListener) Accept() (net.Conn, error) {
+func (l *httpListener) Accept() (net.Conn, error) {
 	select {
-	case conn := <-h.mux.httpConns:
+	case conn := <-l.conns:
 		return conn, nil
-	case <-h.mux.done:
+	case <-l.done:
 		return nil, net.ErrClosed
 	}
-}
-
-func (h *httpOnlyListener) Close() error {
-	return nil // muxListener handles this
-}
-
-func (h *httpOnlyListener) Addr() net.Addr {
-	return h.mux.Listener.Addr()
 }

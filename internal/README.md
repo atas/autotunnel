@@ -65,7 +65,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant client as Client
-    participant mux as muxListener
+    participant mux as peekConn / httpListener
     participant srv as Server
     participant handler as http_handler
     participant mgr as tunnelmgr
@@ -226,7 +226,7 @@ sequenceDiagram
             tls->>tls: Bidirectional TCP copy
         end
     else HTTP
-        srv->>mux: Route to httpConns channel
+        srv->>mux: Route to httpListener
         mux->>http: ServeHTTP(w, r)
         http->>http: Create ReverseProxy
         http->>http: Set X-Forwarded-* headers
@@ -239,7 +239,7 @@ sequenceDiagram
 | File | Purpose |
 |------|---------|
 | `server.go` | `Server` struct, `Listen()`, `Serve()`, `Shutdown()`, connection routing |
-| `mux_listener.go` | `peekConn` (peek without consuming), `muxListener` (routes HTTP vs TLS) |
+| `mux_listener.go` | `peekConn` (peek without consuming), `httpListener` (hands HTTP connections to `http.Server`) |
 | `http_handler.go` | `ServeHTTP()` - reverse proxy with header injection |
 | `tls_passthrough.go` | `handleTLSConnection()`, `extractSNI()` - raw TCP forwarding |
 | `tls_error_handler.go` | `sendTLSErrorPage()` - user-friendly TLS error pages |

@@ -21,7 +21,6 @@ linters:
         - (net.Listener).Close
         - (*crypto/tls.Conn).Close
         - (*github.com/fsnotify/fsnotify.Watcher).Close
-        - (*github.com/atas/autotunnel/internal/httpserver.muxListener).Close
         - os.Setenv
         - os.Unsetenv
         - fmt.Fprintf

@@ -78,7 +78,7 @@ func TestHandleConnection_ClearsFirstByteDeadline(t *testing.T) {
 	if _, err := client.Write([]byte("G")); err != nil {
 		t.Fatal(err)
 	}
-	conn := <-s.listener.httpConns
+	conn := <-s.listener.conns
 	defer conn.Close()
 	time.AfterFunc(400*time.Millisecond, func() { _, _ = client.Write([]byte("ET")) })
 	if _, err := io.ReadFull(conn, make([]byte, 3)); err != nil {

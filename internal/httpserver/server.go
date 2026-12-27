@@ -22,7 +22,7 @@ type Manager interface {
 type Server struct {
 	config            *config.Config
 	manager           Manager
-	listener          *muxListener
+	listener          *httpListener
 	server            *http.Server
 	tlsErrorCert      *tls.Certificate // nil if it could not be generated
 	firstByteTimeout  time.Duration
@@ -51,13 +51,13 @@ func NewServer(cfg *config.Config, mgr Manager) *Server {
 // Listen binds the address. Run it before Serve goes to the background, so that a busy
 // port is reported at once and a Shutdown that comes right after closes the listener.
 func (s *Server) Listen() error {
-	mux, err := newMuxListener(s.config.HTTP.ListenAddr)
+	l, err := net.Listen("tcp", s.config.HTTP.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", s.config.HTTP.ListenAddr, err)
 	}
-	s.listener = mux
-	if !isLoopback(mux.Addr()) {
-		log.Print(exposureWarning(mux.Addr(), s.config.HTTP.K8s.DynamicHost))
+	s.listener = &httpListener{Listener: l, conns: make(chan net.Conn), done: s.ctx.Done()}
+	if !isLoopback(l.Addr()) {
+		log.Print(exposureWarning(l.Addr(), s.config.HTTP.K8s.DynamicHost))
 	}
 
 	s.server = &http.Server{
@@ -86,9 +86,8 @@ func exposureWarning(addr net.Addr, dynamicHost string) string {
 
 // Serve handles connections on the listener from Listen until Shutdown.
 func (s *Server) Serve() {
-	mux := s.listener
 	go func() {
-		err := s.server.Serve(mux.httpListener())
+		err := s.server.Serve(s.listener)
 		// these errors are expected during shutdown, don't spam the logs
 		if err != nil && err != http.ErrServerClosed && !strings.Contains(err.Error(), "use of closed network connection") {
 			log.Printf("HTTP server error: %v", err)
@@ -99,7 +98,8 @@ func (s *Server) Serve() {
 
 	var retryDelay time.Duration
 	for {
-		conn, err := mux.Listener.Accept()
+		// The embedded listener has every connection, s.listener only those handed to http.Server
+		conn, err := s.listener.Listener.Accept()
 		if err != nil {
 			if s.ctx.Err() != nil {
 				return
@@ -130,7 +130,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 		s.handleTLSConnection(peekConn)
 	} else {
 		select {
-		case s.listener.httpConns <- peekConn:
+		case s.listener.conns <- peekConn:
 		case <-s.ctx.Done():
 			_ = conn.Close()
 		}
