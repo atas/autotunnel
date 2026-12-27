@@ -8,7 +8,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/atas/autotunnel/internal/config"
 	"github.com/atas/autotunnel/internal/httpserver"
@@ -148,9 +147,6 @@ func run(configPath string, cfg *config.Config, configWatcher *watcher.ConfigWat
 				log.Printf("Failed to start with new config: %v (trying the newer config)", startErr)
 			}
 		}
-
-		// Small delay before restart to let ports release
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 

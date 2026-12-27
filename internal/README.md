@@ -144,7 +144,6 @@ sequenceDiagram
     main->>main: Shutdown HTTP server
     main->>main: Shutdown TCP server
     main->>main: Shutdown tunnel manager
-    Note over main: Small delay for port release
 
     main->>main: Reinitialize with new config
     main->>main: Start all components
