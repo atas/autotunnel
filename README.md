@@ -277,7 +277,7 @@ http:
         namespace: argocd           # Kubernetes namespace
         service: argocd-server      # Kubernetes service name
         port: 443                   # Service port
-        scheme: https               # Sets X-Forwarded-Proto header
+        scheme: https               # The target speaks HTTPS. Also sent as X-Forwarded-Proto
 
       grafana.localhost:
         context: microk8s
@@ -366,7 +366,7 @@ Route hostnames are case-insensitive. Each route requires either `service` or `p
 | `service`   | Service name (autotunnel discovers a ready pod)             |
 | `pod`       | Pod name (direct targeting, no discovery)                   |
 | `port`      | Service or pod port                                         |
-| `scheme`    | `http` (default) or `https` - sets X-Forwarded-Proto header |
+| `scheme`    | `http` (default) or `https` - protocol the target speaks, used for `http://` requests and sent as X-Forwarded-Proto |
 
 ### Dynamic Routing Options
 

@@ -52,6 +52,7 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	lowercaseHostnames(cfg.HTTP.K8s.Routes)
+	normalizeSchemes(cfg.HTTP.K8s.Routes)
 
 	return cfg, nil
 }
@@ -69,6 +70,18 @@ func lowercaseHostnames(routes map[string]K8sRouteConfig) {
 			routes[lower] = routes[hostname]
 		}
 		delete(routes, hostname)
+	}
+}
+
+// normalizeSchemes puts the route schemes in lowercase and logs unknown ones. They are not errors, as
+// a route that is only used through TLS passthrough works with any scheme.
+func normalizeSchemes(routes map[string]K8sRouteConfig) {
+	for hostname, route := range routes {
+		route.Scheme = strings.ToLower(route.Scheme)
+		routes[hostname] = route
+		if route.Scheme != "" && route.Scheme != "http" && route.Scheme != "https" {
+			log.Printf("Warning: route %q has an unknown scheme %q, http:// requests to it will fail (use \"http\" or \"https\")", hostname, route.Scheme)
+		}
 	}
 }
 

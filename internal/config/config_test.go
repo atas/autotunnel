@@ -92,6 +92,30 @@ http:
 	}
 }
 
+func TestLoadConfig_RouteScheme(t *testing.T) {
+	cfg, logs, err := loadWithLogs(t, `apiVersion: autotunnel/v1
+http:
+  listen: "127.0.0.1:8989"
+  idle_timeout: 60m
+  k8s:
+    routes:
+      default.localhost: {context: c, namespace: n, service: s, port: 80}
+      upper.localhost: {context: c, namespace: n, service: s, port: 443, scheme: HTTPS}
+      typo.localhost: {context: c, namespace: n, service: s, port: 443, scheme: htps}
+`)
+	if err != nil {
+		t.Fatalf("An unknown scheme must not fail the load: %v", err)
+	}
+	for host, want := range map[string]string{"default.localhost": "", "upper.localhost": "https", "typo.localhost": "htps"} {
+		if got := cfg.HTTP.K8s.Routes[host].Scheme; got != want {
+			t.Errorf("scheme of %s = %q, want %q", host, got, want)
+		}
+	}
+	if strings.Count(logs, "Warning") != 1 || !strings.Contains(logs, `"typo.localhost"`) {
+		t.Errorf("logs = %q, want one warning, about typo.localhost", logs)
+	}
+}
+
 func TestLoadConfig_NoWarningsForKnownKeys(t *testing.T) {
 	if _, logs, err := loadWithLogs(t, defaultConfigTemplate); err != nil || logs != "" {
 		t.Errorf("Default config: err=%v logs=%q", err, logs)

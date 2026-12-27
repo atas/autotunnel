@@ -22,7 +22,7 @@ type K8sRouteConfig struct {
 	Service   string `yaml:"service"` // Target service name (mutually exclusive with Pod)
 	Pod       string `yaml:"pod"`     // Target pod name directly (mutually exclusive with Service)
 	Port      int    `yaml:"port"`
-	Scheme    string `yaml:"scheme"` // "http" or "https" - controls X-Forwarded-Proto header (default: http)
+	Scheme    string `yaml:"scheme"` // "http" (default) or "https" - protocol the target speaks, also sent as X-Forwarded-Proto
 }
 
 // TargetName returns a display name for the target (pod or service)
