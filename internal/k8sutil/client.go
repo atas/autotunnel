@@ -94,6 +94,9 @@ func (f *ClientFactory) GetClientForContext(kubeconfigPaths []string, contextNam
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to build REST config for context %s: %w", contextName, err)
 	}
+	// Each jump connection makes two API calls, and the default of 5/s delays a connection pool by seconds
+	restConfig.QPS = 50
+	restConfig.Burst = 100
 
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {

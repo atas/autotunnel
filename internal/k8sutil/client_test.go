@@ -58,6 +58,22 @@ func TestGetClientForContext_SameContextNameInDifferentKubeconfigs(t *testing.T)
 	}
 }
 
+func TestGetClientForContext_RaisesDefaultRateLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	writeKubeconfig(t, path, "ctx", "https://a.example:6443")
+
+	clientset, cfg, err := NewClientFactory(false).GetClientForContext([]string{path}, "ctx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.QPS != 50 || cfg.Burst != 100 {
+		t.Errorf("QPS = %v, Burst = %d, want 50 and 100", cfg.QPS, cfg.Burst)
+	}
+	if got := clientset.CoreV1().RESTClient().GetRateLimiter().QPS(); got != 50 {
+		t.Errorf("QPS of the clientset = %v, want 50", got)
+	}
+}
+
 func TestGetClientForContext_CachedWhileKubeconfigUnchanged(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config")
 	writeKubeconfig(t, path, "ctx", "https://a.example:6443")
