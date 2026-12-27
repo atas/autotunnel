@@ -1,7 +1,6 @@
 package httpserver
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net"
@@ -11,56 +10,7 @@ import (
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
-	"github.com/atas/autotunnel/internal/tunnel"
-	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
-
-// tlsMockTunnel implements tunnelmgr.TunnelHandle for TLS tests
-type tlsMockTunnel struct {
-	running     bool
-	localPort   int
-	startErr    error
-	startCalled bool
-	touchCalled bool
-}
-
-func (m *tlsMockTunnel) IsRunning() bool { return m.running }
-func (m *tlsMockTunnel) Start(ctx context.Context) error {
-	m.startCalled = true
-	if m.startErr != nil {
-		return m.startErr
-	}
-	m.running = true
-	return nil
-}
-func (m *tlsMockTunnel) Stop()                       {}
-func (m *tlsMockTunnel) LocalPort() int              { return m.localPort }
-func (m *tlsMockTunnel) Scheme() string              { return "https" }
-func (m *tlsMockTunnel) Touch()                      { m.touchCalled = true }
-func (m *tlsMockTunnel) IdleDuration() time.Duration { return 0 }
-func (m *tlsMockTunnel) State() tunnel.State         { return tunnel.StateRunning }
-func (m *tlsMockTunnel) MarkFailed(err error)        { m.running = false }
-
-// tlsMockManager implements Manager interface for TLS tests
-type tlsMockManager struct {
-	mu       sync.Mutex
-	tunnel   tunnelmgr.TunnelHandle
-	err      error
-	getCalls []string
-}
-
-func (m *tlsMockManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.getCalls = append(m.getCalls, hostname)
-	return m.tunnel, m.err
-}
-
-func (m *tlsMockManager) GetCalls() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]string{}, m.getCalls...)
-}
 
 func TestExtractSNI_EmptyData(t *testing.T) {
 	_, err := extractSNI([]byte{})
@@ -174,11 +124,11 @@ func TestExtractSNI_InvalidName(t *testing.T) {
 func TestHandleTLSConnection_Success(t *testing.T) {
 	// Create a TLS backend using net.Pipe for simplicity
 	// We just need to verify the TLS passthrough extracts SNI and routes correctly
-	mockTun := &tlsMockTunnel{
+	mockTun := &mockTunnel{
 		running:   true,
 		localPort: 12345, // Dummy port - we won't actually connect
 	}
-	mockMgr := &tlsMockManager{tunnel: mockTun}
+	mockMgr := newMockManager(mockTun)
 
 	cfg := &config.Config{
 		Verbose: false,
@@ -236,14 +186,14 @@ func TestHandleTLSConnection_Success(t *testing.T) {
 	}
 
 	// Verify manager was called with correct hostname
-	calls := mockMgr.GetCalls()
+	calls := mockMgr.getCalls()
 	if len(calls) != 1 || calls[0] != testSNI {
 		t.Errorf("Expected GetOrCreateTunnel called with %q, got %v", testSNI, calls)
 	}
 }
 
 func TestHandleTLSConnection_UnknownSNI(t *testing.T) {
-	mockMgr := &tlsMockManager{
+	mockMgr := &mockManager{
 		err: errors.New("no route configured"),
 	}
 
@@ -273,17 +223,17 @@ func TestHandleTLSConnection_UnknownSNI(t *testing.T) {
 	server.handleTLSConnection(pc)
 
 	// Should have tried to look up the unknown host
-	if len(mockMgr.getCalls) != 1 || mockMgr.getCalls[0] != testSNI {
-		t.Errorf("Expected lookup for %q, got %v", testSNI, mockMgr.getCalls)
+	if len(mockMgr.getCalls()) != 1 || mockMgr.getCalls()[0] != testSNI {
+		t.Errorf("Expected lookup for %q, got %v", testSNI, mockMgr.getCalls())
 	}
 }
 
 func TestHandleTLSConnection_TunnelStartError(t *testing.T) {
-	mockTun := &tlsMockTunnel{
+	mockTun := &mockTunnel{
 		running:  false,
 		startErr: errors.New("failed to start tunnel"),
 	}
-	mockMgr := &tlsMockManager{tunnel: mockTun}
+	mockMgr := newMockManager(mockTun)
 
 	cfg := &config.Config{
 		Verbose: false,

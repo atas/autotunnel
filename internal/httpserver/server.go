@@ -25,6 +25,7 @@ type Server struct {
 	server               *http.Server
 	tlsErrorCertProvider *tlsErrorCertProvider
 	firstByteTimeout     time.Duration
+	backendProbeDelay    time.Duration
 
 	ctx    context.Context // ends at Shutdown
 	cancel context.CancelFunc
@@ -40,17 +41,10 @@ func NewServer(cfg *config.Config, mgr Manager) *Server {
 		manager:              mgr,
 		tlsErrorCertProvider: certProvider,
 		firstByteTimeout:     HTTPReadHeaderTimeout,
+		backendProbeDelay:    BackendProbeDelay,
 		ctx:                  ctx,
 		cancel:               cancel,
 	}
-}
-
-// Start listens and then serves until Shutdown.
-func (s *Server) Start() error {
-	if err := s.Listen(); err != nil {
-		return err
-	}
-	return s.Serve()
 }
 
 // Listen binds the address. Run it before Serve goes to the background, so that a busy
@@ -90,7 +84,7 @@ func exposureWarning(addr net.Addr, dynamicHost string) string {
 }
 
 // Serve handles connections on the listener from Listen until Shutdown.
-func (s *Server) Serve() error {
+func (s *Server) Serve() {
 	mux := s.listener
 	go func() {
 		err := s.server.Serve(mux.httpListener())
@@ -107,7 +101,7 @@ func (s *Server) Serve() error {
 		conn, err := mux.Listener.Accept()
 		if err != nil {
 			if s.ctx.Err() != nil {
-				return nil
+				return
 			}
 			log.Printf("Accept error: %v", err)
 			retryDelay = netutil.WaitAcceptRetry(s.ctx, retryDelay)
@@ -142,7 +136,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 	}
 }
 
-func (s *Server) Shutdown(ctx context.Context) error {
+func (s *Server) Shutdown() {
 	s.cancel()
 	// Close listener first - unblocks Accept() calls
 	if s.listener != nil {
@@ -151,5 +145,4 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.server != nil {
 		_ = s.server.Close()
 	}
-	return nil
 }

@@ -21,10 +21,6 @@ func (c *peekConn) Read(b []byte) (int, error) {
 	return c.reader.Read(b)
 }
 
-func (c *peekConn) Peek(n int) ([]byte, error) {
-	return c.reader.Peek(n)
-}
-
 func (c *peekConn) isTLS() (bool, error) {
 	// 0x16 = TLS handshake record type
 	b, err := c.reader.Peek(1)

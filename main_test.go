@@ -2,20 +2,18 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
+	"github.com/atas/autotunnel/internal/testutil"
 	"github.com/atas/autotunnel/internal/watcher"
 )
 
@@ -47,19 +45,9 @@ http:
 
 func freePort(t *testing.T) int {
 	t.Helper()
-	port, holder := holdPort(t)
+	port, holder := testutil.HoldPort(t)
 	_ = holder.Close()
 	return port
-}
-
-func holdPort(t *testing.T) (int, net.Listener) {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Failed to listen: %v", err)
-	}
-	t.Cleanup(func() { _ = l.Close() })
-	return l.Addr().(*net.TCPAddr).Port, l
 }
 
 func writeConfig(t *testing.T, path, content string) {
@@ -67,31 +55,6 @@ func writeConfig(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatalf("Failed to write config: %v", err)
 	}
-}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func captureLog(t *testing.T) *syncBuffer {
-	t.Helper()
-	buf := &syncBuffer{}
-	log.SetOutput(buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	return buf
 }
 
 type runningApp struct {
@@ -192,7 +155,7 @@ func TestRun_BusyPortAtFirstStartExits(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			busy, _ := holdPort(t)
+			busy, _ := testutil.HoldPort(t)
 			configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 			writeConfig(t, configPath, tt.content(busy))
 			cfg, err := config.LoadConfig(configPath)
@@ -237,7 +200,7 @@ func TestRun_ReloadToBusyPortKeepsRunning(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logs := captureLog(t)
+			logs := testutil.CaptureLog(t)
 			httpPort, tcpPort := freePort(t), freePort(t)
 			app := startRun(t, testConfig(t, httpPort, tcpPort))
 			app.waitFor(t, "first start", func() bool { return isListening(httpPort) && isListening(tcpPort) })
@@ -251,7 +214,7 @@ func TestRun_ReloadToBusyPortKeepsRunning(t *testing.T) {
 				t.Fatalf("Request before the reload failed: %v", err)
 			}
 
-			busy, holder := holdPort(t)
+			busy, holder := testutil.HoldPort(t)
 			edited := tt.edit(t, httpPort, tcpPort, busy)
 			writeConfig(t, app.configPath, edited)
 			app.waitFor(t, "failure to be logged", func() bool { return strings.Contains(logs.String(), "keeping current config") })
@@ -283,13 +246,13 @@ func TestRun_FailedRestartRestoresOldConfig(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logs := captureLog(t)
+			logs := testutil.CaptureLog(t)
 			httpPort, tcpPort := freePort(t), freePort(t)
 			app := startRun(t, testConfig(t, httpPort, tcpPort))
 			app.waitFor(t, "first start", func() bool { return isListening(httpPort) && isListening(tcpPort) })
 			original := app.watcher.GetConfig()
 
-			busy, _ := holdPort(t)
+			busy, _ := testutil.HoldPort(t)
 			hand := func(content string) {
 				t.Helper()
 				path := filepath.Join(t.TempDir(), "next.yaml")

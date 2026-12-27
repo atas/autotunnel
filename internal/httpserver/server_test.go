@@ -2,7 +2,6 @@ package httpserver
 
 import (
 	"bufio"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -429,7 +428,7 @@ func TestPeekConn_ReadAfterPeek(t *testing.T) {
 	pc := newPeekConn(server)
 
 	// Peek at first byte
-	peeked, err := pc.Peek(1)
+	peeked, err := pc.reader.Peek(1)
 	if err != nil {
 		t.Fatalf("Peek failed: %v", err)
 	}
@@ -477,19 +476,16 @@ func TestServer_ShutdownAfterListenFreesPort(t *testing.T) {
 	cfg.HTTP.ListenAddr = l.Addr().String()
 	_ = l.Close()
 
-	s := NewServer(cfg, &retryMockManager{})
+	s := NewServer(cfg, &mockManager{})
 	if err := s.Listen(); err != nil {
 		t.Fatal(err)
 	}
-	_ = s.Shutdown(context.Background())
+	s.Shutdown()
 
-	served := make(chan error, 1)
-	go func() { served <- s.Serve() }()
+	served := make(chan struct{})
+	go func() { s.Serve(); close(served) }()
 	select {
-	case err := <-served:
-		if err != nil {
-			t.Errorf("Serve after Shutdown = %v, want nil", err)
-		}
+	case <-served:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Serve did not return after Shutdown")
 	}

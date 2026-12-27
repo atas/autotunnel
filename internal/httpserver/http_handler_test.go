@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,12 +19,14 @@ import (
 
 // mockTunnel implements tunnelmgr.TunnelHandle for testing
 type mockTunnel struct {
-	running     bool
-	localPort   int
-	scheme      string
-	startErr    error
-	startCalled bool
-	touchCalled bool
+	running      bool
+	localPort    int
+	scheme       string
+	startErr     error
+	startCalled  bool
+	touchCalled  bool
+	markedFailed bool
+	failedErr    error
 }
 
 func (m *mockTunnel) IsRunning() bool { return m.running }
@@ -43,74 +47,46 @@ func (m *mockTunnel) Scheme() string {
 	return m.scheme
 }
 func (m *mockTunnel) Touch()                      { m.touchCalled = true }
+func (m *mockTunnel) Acquire()                    {}
+func (m *mockTunnel) Release()                    {}
+func (m *mockTunnel) ActiveConns() int            { return 0 }
 func (m *mockTunnel) IdleDuration() time.Duration { return 0 }
 func (m *mockTunnel) State() tunnel.State         { return tunnel.StateRunning }
-func (m *mockTunnel) MarkFailed(err error)        { m.running = false }
-
-// retryMockTunnel is a mock tunnel that can simulate a dead port-forward.
-// On the first request it points to a dead port; after MarkFailed + recreation
-// it points to a working backend.
-type retryMockTunnel struct {
-	running      bool
-	localPort    int
-	scheme       string
-	startCalled  bool
-	touchCalled  bool
-	markedFailed bool
-	failedErr    error
-}
-
-func (m *retryMockTunnel) IsRunning() bool { return m.running }
-func (m *retryMockTunnel) Start(ctx context.Context) error {
-	m.startCalled = true
-	m.running = true
-	return nil
-}
-func (m *retryMockTunnel) Stop()          {}
-func (m *retryMockTunnel) LocalPort() int { return m.localPort }
-func (m *retryMockTunnel) Scheme() string {
-	if m.scheme == "" {
-		return "http"
-	}
-	return m.scheme
-}
-func (m *retryMockTunnel) Touch()                      { m.touchCalled = true }
-func (m *retryMockTunnel) IdleDuration() time.Duration { return 0 }
-func (m *retryMockTunnel) State() tunnel.State         { return tunnel.StateRunning }
-func (m *retryMockTunnel) MarkFailed(err error) {
+func (m *mockTunnel) MarkFailed(err error) {
 	m.markedFailed = true
 	m.failedErr = err
 	m.running = false
 }
 
-// mockManager implements Manager interface for testing
+// mockManager implements Manager. It hands out its tunnels in order, the last one from then on,
+// as when a dead tunnel is replaced with a fresh one.
 type mockManager struct {
-	tunnel   tunnelmgr.TunnelHandle
-	err      error
-	getCalls []string
+	tunnels []tunnelmgr.TunnelHandle
+	err     error
+
+	mu    sync.Mutex
+	calls []string
+}
+
+func newMockManager(tunnels ...tunnelmgr.TunnelHandle) *mockManager {
+	return &mockManager{tunnels: tunnels}
 }
 
 func (m *mockManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle, error) {
-	m.getCalls = append(m.getCalls, hostname)
-	return m.tunnel, m.err
-}
-
-// retryMockManager returns different tunnels on successive calls,
-// simulating a dead tunnel being replaced with a fresh one.
-type retryMockManager struct {
-	tunnels   []tunnelmgr.TunnelHandle
-	callIndex int
-	getCalls  []string
-}
-
-func (m *retryMockManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle, error) {
-	m.getCalls = append(m.getCalls, hostname)
-	idx := m.callIndex
-	if idx >= len(m.tunnels) {
-		idx = len(m.tunnels) - 1
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, hostname)
+	if m.err != nil {
+		return nil, m.err
 	}
-	m.callIndex++
-	return m.tunnels[idx], nil
+	return m.tunnels[min(len(m.calls), len(m.tunnels))-1], nil
+}
+
+// getCalls returns the hostnames asked for so far.
+func (m *mockManager) getCalls() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.calls)
 }
 
 func testHTTPConfig() *config.Config {
@@ -138,7 +114,7 @@ func TestServer_ServeHTTP_ValidHost(t *testing.T) {
 		localPort: backendPort,
 		scheme:    "http",
 	}
-	mockMgr := &mockManager{tunnel: mockTun}
+	mockMgr := newMockManager(mockTun)
 	cfg := testHTTPConfig()
 
 	server := NewServer(cfg, mockMgr)
@@ -154,8 +130,8 @@ func TestServer_ServeHTTP_ValidHost(t *testing.T) {
 	}
 
 	// Verify manager was called with correct hostname (without port)
-	if len(mockMgr.getCalls) != 1 || mockMgr.getCalls[0] != "test.localhost" {
-		t.Errorf("Expected GetOrCreateTunnel called with 'test.localhost', got %v", mockMgr.getCalls)
+	if len(mockMgr.getCalls()) != 1 || mockMgr.getCalls()[0] != "test.localhost" {
+		t.Errorf("Expected GetOrCreateTunnel called with 'test.localhost', got %v", mockMgr.getCalls())
 	}
 
 	// Verify Touch was called
@@ -202,7 +178,7 @@ func TestServer_ServeHTTP_HostWithPort(t *testing.T) {
 		running:   true,
 		localPort: backendPort,
 	}
-	mockMgr := &mockManager{tunnel: mockTun}
+	mockMgr := newMockManager(mockTun)
 	cfg := testHTTPConfig()
 
 	server := NewServer(cfg, mockMgr)
@@ -215,8 +191,8 @@ func TestServer_ServeHTTP_HostWithPort(t *testing.T) {
 	server.ServeHTTP(w, req)
 
 	// Should strip port from hostname when looking up route
-	if len(mockMgr.getCalls) != 1 || mockMgr.getCalls[0] != "myapp.localhost" {
-		t.Errorf("Expected 'myapp.localhost', got %v", mockMgr.getCalls)
+	if len(mockMgr.getCalls()) != 1 || mockMgr.getCalls()[0] != "myapp.localhost" {
+		t.Errorf("Expected 'myapp.localhost', got %v", mockMgr.getCalls())
 	}
 }
 
@@ -244,7 +220,7 @@ func TestServer_ServeHTTP_TunnelStartError(t *testing.T) {
 		running:  false,
 		startErr: errors.New("failed to connect to k8s"),
 	}
-	mockMgr := &mockManager{tunnel: mockTun}
+	mockMgr := newMockManager(mockTun)
 	cfg := testHTTPConfig()
 
 	server := NewServer(cfg, mockMgr)
@@ -277,7 +253,7 @@ func TestServer_ServeHTTP_StartsTunnelIfNotRunning(t *testing.T) {
 		running:   false, // Not running initially
 		localPort: backendPort,
 	}
-	mockMgr := &mockManager{tunnel: mockTun}
+	mockMgr := newMockManager(mockTun)
 	cfg := testHTTPConfig()
 
 	server := NewServer(cfg, mockMgr)
@@ -325,7 +301,7 @@ func TestServer_ServeHTTP_XForwardedHeaders(t *testing.T) {
 		localPort: backendPort,
 		scheme:    "https",
 	}
-	mockMgr := &mockManager{tunnel: mockTun}
+	mockMgr := newMockManager(mockTun)
 	cfg := testHTTPConfig()
 
 	server := NewServer(cfg, mockMgr)
@@ -389,7 +365,7 @@ func TestServer_ServeHTTP_ForwardsClientDetails(t *testing.T) {
 				localPort: backend.Listener.Addr().(*net.TCPAddr).Port,
 				scheme:    "http",
 			}
-			server := NewServer(testHTTPConfig(), &mockManager{tunnel: mockTun})
+			server := NewServer(testHTTPConfig(), newMockManager(mockTun))
 
 			const query = "a=1;b=2&c=%zz"
 			req := httptest.NewRequest("GET", "/?"+query, nil)
@@ -431,7 +407,7 @@ func TestServer_ServeHTTP_HTTPSchemeDefault(t *testing.T) {
 		localPort: backendPort,
 		scheme:    "", // Empty scheme should default to http
 	}
-	mockMgr := &mockManager{tunnel: mockTun}
+	mockMgr := newMockManager(mockTun)
 	cfg := testHTTPConfig()
 
 	server := NewServer(cfg, mockMgr)
@@ -459,22 +435,20 @@ func TestServer_ServeHTTP_RetryOnDeadTunnel(t *testing.T) {
 	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
 
 	// Dead tunnel points to a port that's not listening
-	deadTun := &retryMockTunnel{
+	deadTun := &mockTunnel{
 		running:   true,
 		localPort: 1, // port 1 should refuse connections
 		scheme:    "http",
 	}
 
 	// Fresh tunnel points to working backend
-	freshTun := &retryMockTunnel{
+	freshTun := &mockTunnel{
 		running:   true,
 		localPort: backendPort,
 		scheme:    "http",
 	}
 
-	mockMgr := &retryMockManager{
-		tunnels: []tunnelmgr.TunnelHandle{deadTun, freshTun},
-	}
+	mockMgr := newMockManager(deadTun, freshTun)
 
 	cfg := testHTTPConfig()
 	server := NewServer(cfg, mockMgr)
@@ -491,8 +465,8 @@ func TestServer_ServeHTTP_RetryOnDeadTunnel(t *testing.T) {
 	}
 
 	// Manager should have been called twice (initial + retry)
-	if len(mockMgr.getCalls) != 2 {
-		t.Errorf("Expected 2 GetOrCreateTunnel calls (initial + retry), got %d", len(mockMgr.getCalls))
+	if len(mockMgr.getCalls()) != 2 {
+		t.Errorf("Expected 2 GetOrCreateTunnel calls (initial + retry), got %d", len(mockMgr.getCalls()))
 	}
 
 	// The retry should have succeeded with 200
@@ -509,21 +483,19 @@ func TestServer_ServeHTTP_RetryOnDeadTunnel(t *testing.T) {
 func TestServer_ServeHTTP_RetryFailsGracefully(t *testing.T) {
 	// Both the initial and retry tunnels are dead -- should return 502
 
-	deadTun1 := &retryMockTunnel{
+	deadTun1 := &mockTunnel{
 		running:   true,
 		localPort: 1,
 		scheme:    "http",
 	}
 
-	deadTun2 := &retryMockTunnel{
+	deadTun2 := &mockTunnel{
 		running:   true,
 		localPort: 2,
 		scheme:    "http",
 	}
 
-	mockMgr := &retryMockManager{
-		tunnels: []tunnelmgr.TunnelHandle{deadTun1, deadTun2},
-	}
+	mockMgr := newMockManager(deadTun1, deadTun2)
 
 	cfg := testHTTPConfig()
 	server := NewServer(cfg, mockMgr)

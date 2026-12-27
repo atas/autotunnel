@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atas/autotunnel/internal/tunnelmgr"
+	"github.com/atas/autotunnel/internal/testutil"
 )
 
 // frontServer serves mgr's tunnels through a real http.Server, since request
@@ -25,8 +25,8 @@ func frontServer(mgr Manager) *httptest.Server {
 	return httptest.NewServer(NewServer(testHTTPConfig(), mgr))
 }
 
-func runningTunnel(port int) *retryMockTunnel {
-	return &retryMockTunnel{running: true, localPort: port, scheme: "http"}
+func runningTunnel(port int) *mockTunnel {
+	return &mockTunnel{running: true, localPort: port, scheme: "http"}
 }
 
 func listenerPort(l net.Listener) int {
@@ -36,7 +36,7 @@ func listenerPort(l net.Listener) int {
 // serverCapturingTunnel hands over the *http.Server serving the request, which
 // net/http puts in the context passed to Start.
 type serverCapturingTunnel struct {
-	retryMockTunnel
+	mockTunnel
 	server chan *http.Server
 }
 
@@ -48,31 +48,17 @@ func (c *serverCapturingTunnel) Start(ctx context.Context) error {
 // Whole-request deadlines cut streams, slow responses and slow uploads, so only
 // the header read may be limited. Their real effect takes over 30s to show.
 func TestServer_LimitsOnlyHeaderRead(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
-
 	tun := &serverCapturingTunnel{server: make(chan *http.Server, 1)}
-	cfg := testHTTPConfig()
-	cfg.HTTP.ListenAddr = addr
-	server := NewServer(cfg, &retryMockManager{tunnels: []tunnelmgr.TunnelHandle{tun}})
-	go func() { _ = server.Start() }()
+	server := listeningServer(t)
+	defer server.Shutdown()
+	server.manager = newMockManager(tun)
+	go server.Serve()
 
-	var resp *http.Response
-	for i := 0; i < 100; i++ {
-		if resp, err = http.Get("http://" + addr + "/"); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	resp, err := http.Get("http://" + server.listener.Addr().String() + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	defer func() { _ = server.Shutdown(context.Background()) }()
 
 	s := <-tun.server
 	if s.ReadTimeout != 0 {
@@ -98,7 +84,7 @@ func TestServeHTTP_ClientAbortedUploadKeepsTunnel(t *testing.T) {
 	// The error depends on timing, so try more than once.
 	for i := 0; i < 20; i++ {
 		tun := runningTunnel(listenerPort(backend.Listener))
-		mgr := &retryMockManager{tunnels: []tunnelmgr.TunnelHandle{tun}}
+		mgr := newMockManager(tun)
 		front := frontServer(mgr)
 
 		conn, err := net.Dial("tcp", front.Listener.Addr().String())
@@ -114,8 +100,8 @@ func TestServeHTTP_ClientAbortedUploadKeepsTunnel(t *testing.T) {
 		if tun.markedFailed {
 			t.Fatalf("attempt %d: client abort marked the tunnel failed: %v", i, tun.failedErr)
 		}
-		if len(mgr.getCalls) != 1 {
-			t.Fatalf("attempt %d: got %d GetOrCreateTunnel calls, want 1", i, len(mgr.getCalls))
+		if len(mgr.getCalls()) != 1 {
+			t.Fatalf("attempt %d: got %d GetOrCreateTunnel calls, want 1", i, len(mgr.getCalls()))
 		}
 	}
 }
@@ -133,7 +119,7 @@ func TestServeHTTP_BackendAbortKeepsTunnelAndRetriesGET(t *testing.T) {
 	defer backend.Close()
 
 	tun := runningTunnel(listenerPort(backend.Listener))
-	front := frontServer(&retryMockManager{tunnels: []tunnelmgr.TunnelHandle{tun}})
+	front := frontServer(newMockManager(tun))
 
 	resp, err := http.Get(front.URL + "/")
 	if err != nil {
@@ -187,7 +173,7 @@ func TestServeHTTP_RetryOnlyWhenSafe(t *testing.T) {
 			defer backend.Close()
 
 			tun := runningTunnel(listenerPort(backend.Listener))
-			front := frontServer(&retryMockManager{tunnels: []tunnelmgr.TunnelHandle{tun}})
+			front := frontServer(newMockManager(tun))
 
 			req, err := http.NewRequest(tt.method, front.URL+"/charge?id=5", strings.NewReader(tt.body))
 			if err != nil {
@@ -238,7 +224,7 @@ func TestServeHTTP_DialFailureRetriesPOSTWithBody(t *testing.T) {
 
 	deadTun := runningTunnel(deadPort)
 	freshTun := runningTunnel(listenerPort(backend.Listener))
-	front := frontServer(&retryMockManager{tunnels: []tunnelmgr.TunnelHandle{deadTun, freshTun}})
+	front := frontServer(newMockManager(deadTun, freshTun))
 
 	payload := strings.Repeat("x", 300*1024)
 	resp, err := http.Post(front.URL+"/upload", "text/plain", strings.NewReader(payload))
@@ -314,7 +300,7 @@ func TestServeHTTP_DroppedConnectionKeepsTunnel(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			droppingTun := runningTunnel(droppingBackend(t, 100*time.Millisecond, tt.drain))
-			mgr := &retryMockManager{tunnels: []tunnelmgr.TunnelHandle{droppingTun}}
+			mgr := newMockManager(droppingTun)
 			front := frontServer(mgr)
 			defer front.Close()
 
@@ -334,8 +320,8 @@ func TestServeHTTP_DroppedConnectionKeepsTunnel(t *testing.T) {
 			if droppingTun.markedFailed {
 				t.Errorf("tunnel marked failed: %v", droppingTun.failedErr)
 			}
-			if len(mgr.getCalls) != tt.wantGetCalls {
-				t.Errorf("GetOrCreateTunnel calls = %d, want %d", len(mgr.getCalls), tt.wantGetCalls)
+			if len(mgr.getCalls()) != tt.wantGetCalls {
+				t.Errorf("GetOrCreateTunnel calls = %d, want %d", len(mgr.getCalls()), tt.wantGetCalls)
 			}
 		})
 	}
@@ -350,7 +336,7 @@ func TestServeHTTP_BadRequestBodyKeepsTunnel(t *testing.T) {
 	defer backend.Close()
 
 	tun := runningTunnel(listenerPort(backend.Listener))
-	front := frontServer(&retryMockManager{tunnels: []tunnelmgr.TunnelHandle{tun}})
+	front := frontServer(newMockManager(tun))
 
 	conn, err := net.Dial("tcp", front.Listener.Addr().String())
 	if err != nil {
@@ -384,7 +370,7 @@ func TestServeHTTP_CancelledRequestIsNotReportedAs200(t *testing.T) {
 	defer backend.Close()
 
 	tun := runningTunnel(listenerPort(backend.Listener))
-	front := frontServer(&retryMockManager{tunnels: []tunnelmgr.TunnelHandle{tun}})
+	front := frontServer(newMockManager(tun))
 
 	conn, err := net.Dial("tcp", front.Listener.Addr().String())
 	if err != nil {
@@ -438,7 +424,7 @@ func TestServeHTTP_HTTPSBackendReusesOneConnection(t *testing.T) {
 
 	tun := runningTunnel(listenerPort(backend.Listener))
 	tun.scheme = "https"
-	server := NewServer(testHTTPConfig(), &retryMockManager{tunnels: []tunnelmgr.TunnelHandle{tun}})
+	server := NewServer(testHTTPConfig(), newMockManager(tun))
 
 	for i := 0; i < 10; i++ {
 		req := httptest.NewRequest("GET", "/", nil)
@@ -475,7 +461,7 @@ func TestServeHTTP_ParallelRequestsReuseConnections(t *testing.T) {
 	backend.Start()
 	defer backend.Close()
 
-	tun := &countingTunnel{localPort: listenerPort(backend.Listener)}
+	tun := &testutil.CountingTunnel{Port: listenerPort(backend.Listener)}
 	server := NewServer(testHTTPConfig(), nil)
 
 	for range 3 {
@@ -502,8 +488,109 @@ func TestServeHTTP_ParallelRequestsReuseConnections(t *testing.T) {
 	}
 }
 
+// A pooled connection opens no stream on the port-forward, so a request on one would never
+// notice that the port-forward is black-holed. Only a new connection does.
+func TestServeHTTP_ProbesBackendWhenResponseIsSlow(t *testing.T) {
+	opened, closed := make(chan struct{}, 10), make(chan struct{}, 10)
+	release := make(chan struct{})
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			<-release
+		}
+	}))
+	backend.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			opened <- struct{}{}
+		case http.StateClosed:
+			closed <- struct{}{}
+		}
+	}
+	backend.Start()
+	defer backend.Close()
+
+	server := NewServer(testHTTPConfig(), newMockManager(runningTunnel(listenerPort(backend.Listener))))
+	get := func(path string) int {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Host = "test.localhost"
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	server.backendProbeDelay = 300 * time.Millisecond
+	start := time.Now()
+	if code := get("/"); code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	<-opened
+	if time.Since(start) < server.backendProbeDelay { // or else the machine is too slow to tell
+		select {
+		case <-opened:
+			t.Error("a fast request opened a second connection")
+		case <-time.After(2 * server.backendProbeDelay):
+		}
+	}
+
+	server.backendProbeDelay = 10 * time.Millisecond
+	slow := make(chan int, 1)
+	go func() { slow <- get("/slow") }()
+	for what, happened := range map[string]chan struct{}{"opened": opened, "closed": closed} {
+		select {
+		case <-happened:
+		case <-time.After(5 * time.Second):
+			t.Errorf("no second connection was %s while the request waited", what)
+		}
+	}
+	close(release)
+	if code := <-slow; code != http.StatusOK {
+		t.Errorf("status = %d, want 200 after the probe", code)
+	}
+}
+
+// The response shows that the port-forward works. Probing it then would only put a long download
+// or a WebSocket at risk, as a backend that refuses the probe ends the port-forward.
+func TestServeHTTP_DoesNotProbeOnceResponseStarted(t *testing.T) {
+	opened := make(chan struct{}, 10)
+	release := make(chan struct{})
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	backend.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened <- struct{}{}
+		}
+	}
+	backend.Start()
+	defer backend.Close()
+	defer close(release)
+
+	server := NewServer(testHTTPConfig(), newMockManager(runningTunnel(listenerPort(backend.Listener))))
+	server.backendProbeDelay = 500 * time.Millisecond
+	front := httptest.NewServer(server)
+	defer front.CloseClientConnections()
+
+	start := time.Now()
+	resp, err := front.Client().Get(front.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if time.Since(start) >= server.backendProbeDelay {
+		t.Skip("the machine is too slow to tell")
+	}
+
+	<-opened
+	select {
+	case <-opened:
+		t.Error("the backend was probed while its response was streaming")
+	case <-time.After(2 * server.backendProbeDelay):
+	}
+}
+
 func TestServeHTTP_LogsEscapedPath(t *testing.T) {
-	logs := captureLog(t)
+	logs := testutil.CaptureLog(t)
 	cfg := testHTTPConfig()
 	cfg.Verbose = true
 	server := NewServer(cfg, &mockManager{err: errors.New("no route")})

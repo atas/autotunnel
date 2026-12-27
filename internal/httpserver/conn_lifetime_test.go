@@ -1,45 +1,17 @@
 package httpserver
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
-	"log"
 	"net"
 	"os"
 	"strings"
-	"sync"
-	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/atas/autotunnel/internal/testutil"
 )
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func captureLog(t *testing.T) *syncBuffer {
-	t.Helper()
-	buf := &syncBuffer{}
-	log.SetOutput(buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	return buf
-}
 
 // listeningServer has bound a port but does not serve, so nothing takes HTTP connections.
 func listeningServer(t *testing.T) *Server {
@@ -53,41 +25,27 @@ func listeningServer(t *testing.T) *Server {
 	return s
 }
 
-// failingListener fails every Accept, as when the process is out of file descriptors.
-type failingListener struct {
-	net.Listener
-	accepts atomic.Int32
-}
-
-func (l *failingListener) Accept() (net.Conn, error) {
-	l.accepts.Add(1)
-	return nil, syscall.EMFILE
-}
-
 func TestServe_BacksOffWhenAcceptFails(t *testing.T) {
-	logs := captureLog(t)
+	logs := testutil.CaptureLog(t)
 	s := listeningServer(t)
-	failing := &failingListener{Listener: s.listener.Listener}
+	failing := &testutil.FailingListener{Listener: s.listener.Listener}
 	s.listener.Listener = failing
 
-	served := make(chan error, 1)
-	go func() { served <- s.Serve() }()
+	served := make(chan struct{})
+	go func() { s.Serve(); close(served) }()
 	time.Sleep(200 * time.Millisecond)
 
 	// 5, 10, 20, 40, 80 and 160ms apart
-	if got := failing.accepts.Load(); got > 10 {
+	if got := failing.Accepts.Load(); got > 10 {
 		t.Errorf("Accept called %d times in 200ms, want a handful", got)
 	}
 	if !strings.Contains(logs.String(), "Accept error") {
 		t.Error("Accept error was not logged")
 	}
 
-	_ = s.Shutdown(context.Background())
+	s.Shutdown()
 	select {
-	case err := <-served:
-		if err != nil {
-			t.Errorf("Serve = %v, want nil", err)
-		}
+	case <-served:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return after Shutdown")
 	}
@@ -104,7 +62,7 @@ func expectClosed(t *testing.T, client net.Conn) {
 
 func TestHandleConnection_ClosesSilentConnection(t *testing.T) {
 	s := listeningServer(t)
-	defer func() { _ = s.Shutdown(context.Background()) }()
+	defer s.Shutdown()
 	s.firstByteTimeout = 20 * time.Millisecond
 
 	expectClosed(t, dialThroughServer(t, s))
@@ -113,7 +71,7 @@ func TestHandleConnection_ClosesSilentConnection(t *testing.T) {
 // The first-byte deadline must not cut a connection that is in use.
 func TestHandleConnection_ClearsFirstByteDeadline(t *testing.T) {
 	s := listeningServer(t)
-	defer func() { _ = s.Shutdown(context.Background()) }()
+	defer s.Shutdown()
 	s.firstByteTimeout = 200 * time.Millisecond
 
 	client := dialThroughServer(t, s)
@@ -137,13 +95,13 @@ func TestShutdown_ClosesUnacceptedHTTPConnection(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond) // let it reach the hand-over; closing it earlier is fine too
 
-	_ = s.Shutdown(context.Background())
+	s.Shutdown()
 	expectClosed(t, client)
 }
 
 // blockingTunnel starts for as long as its context allows.
 type blockingTunnel struct {
-	tlsMockTunnel
+	mockTunnel
 	starting chan struct{}
 }
 
@@ -156,7 +114,7 @@ func (b *blockingTunnel) Start(ctx context.Context) error {
 func TestShutdown_EndsTLSTunnelStart(t *testing.T) {
 	s := listeningServer(t)
 	tun := &blockingTunnel{starting: make(chan struct{})}
-	s.manager = &tlsMockManager{tunnel: tun}
+	s.manager = newMockManager(tun)
 
 	client := dialThroughServer(t, s)
 	if _, err := client.Write(generateClientHello("test.localhost")); err != nil {
@@ -165,7 +123,7 @@ func TestShutdown_EndsTLSTunnelStart(t *testing.T) {
 	<-tun.starting
 	_ = client.(*net.TCPConn).CloseWrite() // so that the error page does not wait for the client
 
-	_ = s.Shutdown(context.Background())
+	s.Shutdown()
 	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.Copy(io.Discard, client); errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Error("the tunnel start went on after Shutdown")

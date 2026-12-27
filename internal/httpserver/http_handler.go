@@ -137,7 +137,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// never saw the request, so get a fresh tunnel and send it again. Any other error
 	// can come from the backend, so it leaves the shared tunnel alone, and the request
 	// is only sent again if that is safe. A black-holed port-forward is caught by the
-	// tunnel itself, when it fails to open a stream, so the retry gets a fresh one.
+	// tunnel itself, when it fails to open a stream, so the retry gets a fresh one. A
+	// request on a pooled connection opens no stream: the probe in proxyRequest does.
 	retry := isSafeToRepeat(r)
 	if isDialError(proxyErr) {
 		tunnel.MarkFailed(proxyErr)
@@ -218,15 +219,28 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, host strin
 		Transport: backendTransport,
 	}
 
-	if s.isDynamicHost(host) {
-		proxy.ModifyResponse = stripCookieDomains
-	}
-
 	var proxyErr error
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
 		proxyErr = err
 		// Don't write an HTTP error response here -- let the caller decide
 		// whether to retry or report the error.
+	}
+
+	// A new connection makes the port-forward open a stream, which fails the tunnel, and with it
+	// this request, if the port-forward is black-holed. Once per request: a healthy backend gets
+	// an empty connection, and a draining one that refuses it ends the whole port-forward.
+	probe := time.AfterFunc(s.backendProbeDelay, func() {
+		if conn, err := net.DialTimeout("tcp", targetURL.Host, time.Second); err == nil {
+			_ = conn.Close()
+		}
+	})
+	defer probe.Stop()
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		probe.Stop() // the port-forward works, so don't risk a long response or a WebSocket
+		if s.isDynamicHost(host) {
+			return stripCookieDomains(resp)
+		}
+		return nil
 	}
 
 	proxy.ServeHTTP(w, r)

@@ -1,8 +1,11 @@
 package httpserver
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -58,9 +61,9 @@ func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname st
 	}
 
 	// we already consumed the ClientHello, need to replay it for TLS handshake
-	replayConn := &replayConn{
-		Conn:    conn,
-		initial: clientHello,
+	replayConn := &peekConn{
+		Conn:   conn,
+		reader: bufio.NewReader(io.MultiReader(bytes.NewReader(clientHello), conn)),
 	}
 
 	tlsConn := tls.Server(replayConn, tlsConfig)
@@ -96,24 +99,4 @@ func (s *Server) sendTLSErrorPage(conn net.Conn, clientHello []byte, hostname st
 
 	_, _ = tlsConn.Write([]byte(response))
 	_, _ = tlsConn.Write(body)
-}
-
-type replayConn struct {
-	net.Conn
-	initial  []byte
-	replayed bool
-}
-
-func (r *replayConn) Read(b []byte) (int, error) {
-	if !r.replayed && len(r.initial) > 0 {
-		n := copy(b, r.initial)
-		if n >= len(r.initial) {
-			r.replayed = true
-			r.initial = nil
-		} else {
-			r.initial = r.initial[n:]
-		}
-		return n, nil
-	}
-	return r.Conn.Read(b)
 }

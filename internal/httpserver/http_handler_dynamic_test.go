@@ -34,10 +34,10 @@ func newDynamicTestServer(t *testing.T, backend http.HandlerFunc) (*Server, *moc
 		"static.localhost": {Context: "c", Namespace: "n", Service: "s", Port: 80},
 		testPinnedHost:     {Context: "c", Namespace: "n", Service: "s", Port: 80},
 	}
-	mgr := &mockManager{tunnel: &mockTunnel{
+	mgr := newMockManager(&mockTunnel{
 		running:   true,
 		localPort: ts.Listener.Addr().(*net.TCPAddr).Port,
-	}}
+	})
 	return NewServer(cfg, mgr), mgr
 }
 
@@ -212,8 +212,8 @@ func TestServer_ServeHTTP_DynamicHostRequestCheck(t *testing.T) {
 			if w.Code != tt.want {
 				t.Errorf("status = %d, want %d", w.Code, tt.want)
 			}
-			if tt.want == http.StatusForbidden && (len(mgr.getCalls) != 0 || backendHit.Load()) {
-				t.Errorf("refused request reached manager %v, backend %v", mgr.getCalls, backendHit.Load())
+			if tt.want == http.StatusForbidden && (len(mgr.getCalls()) != 0 || backendHit.Load()) {
+				t.Errorf("refused request reached manager %v, backend %v", mgr.getCalls(), backendHit.Load())
 			}
 			if tt.want == http.StatusOK && !backendHit.Load() {
 				t.Error("allowed request did not reach the backend")

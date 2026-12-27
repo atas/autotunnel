@@ -12,6 +12,10 @@ const (
 	// Each one holds a port-forward stream.
 	BackendIdleConnTimeout = 90 * time.Second
 
+	// BackendProbeDelay is how long a request waits for its response before the port-forward is
+	// probed. Slow but healthy requests are probed too, so it is not shorter.
+	BackendProbeDelay = 10 * time.Second
+
 	// TLSErrorPageDeadline is the deadline for completing TLS error page handshake
 	TLSErrorPageDeadline = 10 * time.Second
 
