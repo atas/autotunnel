@@ -131,6 +131,7 @@ func newWatcher(t *testing.T, configPath string, cliVerbose bool) *ConfigWatcher
 	if err != nil {
 		t.Fatalf("Failed to create watcher: %v", err)
 	}
+	w.debounce = 100 * time.Millisecond
 	return w
 }
 
@@ -162,7 +163,7 @@ func expectNoReload(t *testing.T, w *ConfigWatcher) {
 	select {
 	case <-w.ReloadChan:
 		t.Fatal("Unexpected reload signal")
-	case <-time.After(1200 * time.Millisecond): // debounce is 500ms
+	case <-time.After(400 * time.Millisecond): // newWatcher sets the debounce to 100ms
 	}
 }
 
@@ -616,7 +617,7 @@ func TestConfigWatcher_BusyNeighbourDoesNotDelayReload(t *testing.T) {
 			select {
 			case <-stop:
 				return
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(20 * time.Millisecond):
 				// Saved through a rename, as shells and editors do, so the directory itself changes
 				_ = os.WriteFile(busy+".tmp", []byte(strconv.Itoa(i)), 0644)
 				_ = os.Rename(busy+".tmp", busy)

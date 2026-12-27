@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
@@ -554,49 +555,51 @@ func TestJumpHandler_ensureJumpPodExists_PodAlreadyExists(t *testing.T) {
 }
 
 func TestJumpHandler_ensureJumpPodExists_CreatesPod(t *testing.T) {
-	// Create fake clientset with no existing pod
-	clientset := fake.NewSimpleClientset()
+	synctest.Test(t, func(t *testing.T) {
+		// Create fake clientset with no existing pod
+		clientset := fake.NewSimpleClientset()
 
-	// Track if pod was created and store the created pod
-	podCreated := false
-	var createdPod *corev1.Pod
+		// Track if pod was created and store the created pod
+		podCreated := false
+		var createdPod *corev1.Pod
 
-	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		podCreated = true
-		createAction := action.(k8stesting.CreateAction)
-		pod := createAction.GetObject().(*corev1.Pod).DeepCopy()
-		// Set the pod as running and ready
-		pod.Status = corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-			},
+		clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			podCreated = true
+			createAction := action.(k8stesting.CreateAction)
+			pod := createAction.GetObject().(*corev1.Pod).DeepCopy()
+			// Set the pod as running and ready
+			pod.Status = corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				},
+			}
+			createdPod = pod
+			return false, nil, nil // Let the default handler store it
+		})
+
+		// Return ready status when getting the pod
+		clientset.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			getAction := action.(k8stesting.GetAction)
+			if getAction.GetName() == "autotunnel-jump" && createdPod != nil {
+				return true, createdPod, nil
+			}
+			return false, nil, nil
+		})
+
+		route := createRoute(0)
+
+		handler := NewJumpHandler(route, clientset, nil, false)
+
+		err := handler.ensureJumpPodExists(context.Background())
+		if err != nil {
+			t.Errorf("ensureJumpPodExists failed: %v", err)
 		}
-		createdPod = pod
-		return false, nil, nil // Let the default handler store it
-	})
 
-	// Return ready status when getting the pod
-	clientset.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		getAction := action.(k8stesting.GetAction)
-		if getAction.GetName() == "autotunnel-jump" && createdPod != nil {
-			return true, createdPod, nil
+		if !podCreated {
+			t.Error("expected pod to be created")
 		}
-		return false, nil, nil
 	})
-
-	route := createRoute(0)
-
-	handler := NewJumpHandler(route, clientset, nil, false)
-
-	err := handler.ensureJumpPodExists(context.Background())
-	if err != nil {
-		t.Errorf("ensureJumpPodExists failed: %v", err)
-	}
-
-	if !podCreated {
-		t.Error("expected pod to be created")
-	}
 }
 
 func TestJumpHandler_buildJumpPodSpec(t *testing.T) {
@@ -791,90 +794,98 @@ func setPodReady(t *testing.T, clientset *fake.Clientset) {
 }
 
 func TestJumpHandler_ensureJumpPodExists_WaitsForPendingPod(t *testing.T) {
-	clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: corev1.PodPending}))
-	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
+	synctest.Test(t, func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: corev1.PodPending}))
+		handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
-	var ready atomic.Bool
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		ready.Store(true)
-		setPodReady(t, clientset)
-	}()
+		var ready atomic.Bool
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			ready.Store(true)
+			setPodReady(t, clientset)
+		}()
 
-	if err := handler.ensureJumpPodExists(context.Background()); err != nil {
-		t.Fatalf("ensureJumpPodExists: %v", err)
-	}
-	if !ready.Load() {
-		t.Error("returned before the pending pod became ready")
-	}
-	if n := countActions(clientset, "delete") + countActions(clientset, "create"); n != 0 {
-		t.Errorf("a healthy pending pod must be left alone, got %d create/delete calls", n)
-	}
+		if err := handler.ensureJumpPodExists(context.Background()); err != nil {
+			t.Fatalf("ensureJumpPodExists: %v", err)
+		}
+		if !ready.Load() {
+			t.Error("returned before the pending pod became ready")
+		}
+		if n := countActions(clientset, "delete") + countActions(clientset, "create"); n != 0 {
+			t.Errorf("a healthy pending pod must be left alone, got %d create/delete calls", n)
+		}
+	})
 }
 
 // One failed check while the pod starts must not end the wait.
 func TestJumpHandler_ensureJumpPodExists_LaterCheckMayFail(t *testing.T) {
-	clientset := fake.NewSimpleClientset()
-	readyOnCreate(clientset)
-	gets := 0
-	clientset.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		if gets++; gets == 2 {
-			return true, nil, fmt.Errorf("connection reset")
-		}
-		return false, nil, nil
-	})
-	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
+	synctest.Test(t, func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		readyOnCreate(clientset)
+		gets := 0
+		clientset.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if gets++; gets == 2 {
+				return true, nil, fmt.Errorf("connection reset")
+			}
+			return false, nil, nil
+		})
+		handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
-	if err := handler.ensureJumpPodExists(context.Background()); err != nil {
-		t.Fatalf("ensureJumpPodExists: %v", err)
-	}
-	if gets != 3 {
-		t.Errorf("got %d get calls, want 3", gets)
-	}
+		if err := handler.ensureJumpPodExists(context.Background()); err != nil {
+			t.Fatalf("ensureJumpPodExists: %v", err)
+		}
+		if gets != 3 {
+			t.Errorf("got %d get calls, want 3", gets)
+		}
+	})
 }
 
 func TestJumpHandler_ensureJumpPodExists_TimesOutOnPendingPod(t *testing.T) {
-	clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: corev1.PodPending}))
-	handler := NewJumpHandler(createRoute(100*time.Millisecond), clientset, nil, false)
+	synctest.Test(t, func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: corev1.PodPending}))
+		handler := NewJumpHandler(createRoute(100*time.Millisecond), clientset, nil, false)
 
-	if err := handler.ensureJumpPodExists(context.Background()); err == nil {
-		t.Fatal("expected a timeout for a pod that never becomes ready")
-	}
+		if err := handler.ensureJumpPodExists(context.Background()); err == nil {
+			t.Fatal("expected a timeout for a pod that never becomes ready")
+		}
+	})
 }
 
 func TestJumpHandler_ensureJumpPodExists_RecreatesFinishedPod(t *testing.T) {
 	for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodSucceeded} {
 		t.Run(string(phase), func(t *testing.T) {
-			clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: phase}))
-			readyOnCreate(clientset)
-			handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
+			synctest.Test(t, func(t *testing.T) {
+				clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: phase}))
+				readyOnCreate(clientset)
+				handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
-			if err := handler.ensureJumpPodExists(context.Background()); err != nil {
-				t.Fatalf("ensureJumpPodExists: %v", err)
-			}
+				if err := handler.ensureJumpPodExists(context.Background()); err != nil {
+					t.Fatalf("ensureJumpPodExists: %v", err)
+				}
 
-			pod, err := clientset.CoreV1().Pods("test-ns").Get(context.Background(), "autotunnel-jump", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("get pod: %v", err)
-			}
-			if pod.UID == "old-uid" || pod.Status.Phase != corev1.PodRunning {
-				t.Errorf("pod was not replaced: uid=%q phase=%q", pod.UID, pod.Status.Phase)
-			}
+				pod, err := clientset.CoreV1().Pods("test-ns").Get(context.Background(), "autotunnel-jump", metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get pod: %v", err)
+				}
+				if pod.UID == "old-uid" || pod.Status.Phase != corev1.PodRunning {
+					t.Errorf("pod was not replaced: uid=%q phase=%q", pod.UID, pod.Status.Phase)
+				}
 
-			// A connection racing this one must not be able to delete the replacement.
-			deletes := 0
-			for _, a := range clientset.Actions() {
-				if del, ok := a.(k8stesting.DeleteAction); ok {
-					deletes++
-					pre := del.GetDeleteOptions().Preconditions
-					if pre == nil || pre.UID == nil || *pre.UID != "old-uid" {
-						t.Errorf("delete has no UID precondition for the dead pod: %+v", pre)
+				// A connection racing this one must not be able to delete the replacement.
+				deletes := 0
+				for _, a := range clientset.Actions() {
+					if del, ok := a.(k8stesting.DeleteAction); ok {
+						deletes++
+						pre := del.GetDeleteOptions().Preconditions
+						if pre == nil || pre.UID == nil || *pre.UID != "old-uid" {
+							t.Errorf("delete has no UID precondition for the dead pod: %+v", pre)
+						}
 					}
 				}
-			}
-			if deletes != 1 {
-				t.Errorf("expected one delete call, got %d", deletes)
-			}
+				if deletes != 1 {
+					t.Errorf("expected one delete call, got %d", deletes)
+				}
+			})
 		})
 	}
 }
@@ -895,81 +906,87 @@ func TestJumpHandler_ensureJumpPodExists_KeepsPodItDidNotCreate(t *testing.T) {
 }
 
 func TestJumpHandler_ensureJumpPodExists_WaitsOutTerminatingPod(t *testing.T) {
-	now := metav1.Now()
-	// Ready=True on purpose: a pod being deleted can still report ready.
-	pod := managedPod(readyPodStatus())
-	pod.DeletionTimestamp = &now
-	clientset := fake.NewSimpleClientset(pod)
-	readyOnCreate(clientset)
-	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
+	synctest.Test(t, func(t *testing.T) {
+		now := metav1.Now()
+		// Ready=True on purpose: a pod being deleted can still report ready.
+		pod := managedPod(readyPodStatus())
+		pod.DeletionTimestamp = &now
+		clientset := fake.NewSimpleClientset(pod)
+		readyOnCreate(clientset)
+		handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		if err := clientset.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), "test-ns", "autotunnel-jump"); err != nil {
-			t.Errorf("remove terminating pod: %v", err)
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			if err := clientset.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), "test-ns", "autotunnel-jump"); err != nil {
+				t.Errorf("remove terminating pod: %v", err)
+			}
+		}()
+
+		if err := handler.ensureJumpPodExists(context.Background()); err != nil {
+			t.Fatalf("ensureJumpPodExists: %v", err)
 		}
-	}()
-
-	if err := handler.ensureJumpPodExists(context.Background()); err != nil {
-		t.Fatalf("ensureJumpPodExists: %v", err)
-	}
-	if n := countActions(clientset, "create"); n != 1 {
-		t.Errorf("expected the pod to be recreated once it was gone, got %d create calls", n)
-	}
-	if n := countActions(clientset, "delete"); n != 0 {
-		t.Errorf("a terminating pod is already on its way out, got %d delete calls", n)
-	}
+		if n := countActions(clientset, "create"); n != 1 {
+			t.Errorf("expected the pod to be recreated once it was gone, got %d create calls", n)
+		}
+		if n := countActions(clientset, "delete"); n != 0 {
+			t.Errorf("a terminating pod is already on its way out, got %d delete calls", n)
+		}
+	})
 }
 
 func TestJumpHandler_ensureJumpPodExists_LostDeleteRaceIsNotFatal(t *testing.T) {
-	clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: corev1.PodFailed}))
-	// Another connection replaced the dead pod between our Get and our Delete.
-	clientset.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		fresh := managedPod(readyPodStatus())
-		fresh.UID = "fresh-uid"
-		if err := clientset.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), fresh, "test-ns"); err != nil {
-			t.Errorf("replace pod: %v", err)
-		}
-		return true, nil, errors.NewConflict(schema.GroupResource{Resource: "pods"}, "autotunnel-jump", fmt.Errorf("uid mismatch"))
-	})
-	handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
+	synctest.Test(t, func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(managedPod(corev1.PodStatus{Phase: corev1.PodFailed}))
+		// Another connection replaced the dead pod between our Get and our Delete.
+		clientset.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			fresh := managedPod(readyPodStatus())
+			fresh.UID = "fresh-uid"
+			if err := clientset.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), fresh, "test-ns"); err != nil {
+				t.Errorf("replace pod: %v", err)
+			}
+			return true, nil, errors.NewConflict(schema.GroupResource{Resource: "pods"}, "autotunnel-jump", fmt.Errorf("uid mismatch"))
+		})
+		handler := NewJumpHandler(createRoute(10*time.Second), clientset, nil, false)
 
-	if err := handler.ensureJumpPodExists(context.Background()); err != nil {
-		t.Fatalf("ensureJumpPodExists: %v", err)
-	}
+		if err := handler.ensureJumpPodExists(context.Background()); err != nil {
+			t.Fatalf("ensureJumpPodExists: %v", err)
+		}
+	})
 }
 
 func TestJumpHandler_ensureJumpPodExists_ConcurrentFirstConnections(t *testing.T) {
-	clientset := fake.NewSimpleClientset()
-	route := createRoute(10 * time.Second)
+	synctest.Test(t, func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		route := createRoute(10 * time.Second)
 
-	var ready atomic.Bool
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		ready.Store(true)
-		setPodReady(t, clientset)
-	}()
-
-	var wg sync.WaitGroup
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
+		var ready atomic.Bool
 		go func() {
-			defer wg.Done()
-			// server.go builds one handler per connection, so these share nothing.
-			handler := NewJumpHandler(route, clientset, nil, false)
-			if err := handler.ensureJumpPodExists(context.Background()); err != nil {
-				t.Errorf("ensureJumpPodExists: %v", err)
-			}
-			if !ready.Load() {
-				t.Error("a connection went on before the pod was ready")
-			}
+			time.Sleep(200 * time.Millisecond)
+			ready.Store(true)
+			setPodReady(t, clientset)
 		}()
-	}
-	wg.Wait()
 
-	if n := countActions(clientset, "delete"); n != 0 {
-		t.Errorf("no pod should be deleted, got %d delete calls", n)
-	}
+		var wg sync.WaitGroup
+		for i := 0; i < 5; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// server.go builds one handler per connection, so these share nothing.
+				handler := NewJumpHandler(route, clientset, nil, false)
+				if err := handler.ensureJumpPodExists(context.Background()); err != nil {
+					t.Errorf("ensureJumpPodExists: %v", err)
+				}
+				if !ready.Load() {
+					t.Error("a connection went on before the pod was ready")
+				}
+			}()
+		}
+		wg.Wait()
+
+		if n := countActions(clientset, "delete"); n != 0 {
+			t.Errorf("no pod should be deleted, got %d delete calls", n)
+		}
+	})
 }
 
 // runForwardCommand runs the command in a real shell with only the given fake

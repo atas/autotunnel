@@ -34,6 +34,7 @@ type ConfigWatcher struct {
 	watchPath  string // configPath made absolute, with its directory's symlinks resolved
 	notifier   notifier
 	cliVerbose bool // Preserve CLI --verbose flag across reloads
+	debounce   time.Duration
 
 	mu            sync.Mutex
 	currentConfig *config.Config
@@ -69,6 +70,7 @@ func NewConfigWatcher(configPath string, initialConfig *config.Config, cliVerbos
 		watchPath:     filepath.Join(dir, filepath.Base(absPath)),
 		notifier:      n,
 		cliVerbose:    cliVerbose,
+		debounce:      500 * time.Millisecond,
 		currentConfig: initialConfig,
 		ReloadChan:    make(chan struct{}, 1),
 		stopChan:      make(chan struct{}),
@@ -141,7 +143,7 @@ func (cw *ConfigWatcher) watchLoop() {
 		if debounceTimer != nil {
 			debounceTimer.Stop()
 		}
-		debounceTimer = time.AfterFunc(500*time.Millisecond, cw.reloadIfChanged)
+		debounceTimer = time.AfterFunc(cw.debounce, cw.reloadIfChanged)
 	}
 
 	for {
