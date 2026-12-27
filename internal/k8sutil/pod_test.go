@@ -96,7 +96,8 @@ func TestFindReadyPod_TerminatingPods(t *testing.T) {
 		want string
 	}{
 		{"ready pod wins", []*corev1.Pod{pod("a", ready, true), pod("b", notReady, false), pod("c", ready, false)}, "c"},
-		{"running pod wins", []*corev1.Pod{pod("a", ready, true), pod("b", notReady, false)}, "b"},
+		{"ready beats a replacement that is still starting", []*corev1.Pod{pod("a", notReady, false), pod("b", ready, true)}, "b"},
+		{"none ready, running pod wins", []*corev1.Pod{pod("a", notReady, true), pod("b", notReady, false)}, "b"},
 		{"only terminating", []*corev1.Pod{pod("a", notReady, true), pod("b", ready, true)}, "b"},
 	}
 	for _, tt := range tests {
