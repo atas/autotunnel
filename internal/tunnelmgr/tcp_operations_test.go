@@ -1,25 +1,17 @@
 package tunnelmgr
 
 import (
+	"maps"
 	"testing"
-	"time"
 
 	"github.com/atas/autotunnel/internal/config"
-	"github.com/atas/autotunnel/internal/tunnel"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
 
-// testConfigWithTCP creates a test config with both HTTP and TCP routes
-func testConfigWithTCP(httpRoutes map[string]config.K8sRouteConfig, tcpRoutes map[int]config.TCPRouteConfig) *config.Config {
+// testConfigWithTCP creates a test config with TCP routes
+func testConfigWithTCP(tcpRoutes map[int]config.TCPRouteConfig) *config.Config {
 	return &config.Config{
-		HTTP: config.HTTPConfig{
-			ListenAddr:  ":8989",
-			IdleTimeout: 60 * time.Minute,
-			K8s: config.K8sConfig{
-				Routes: httpRoutes,
-			},
-		},
 		TCP: config.TCPConfig{
 			K8s: config.TCPK8sConfig{
 				Routes:              tcpRoutes,
@@ -30,13 +22,13 @@ func testConfigWithTCP(httpRoutes map[string]config.K8sRouteConfig, tcpRoutes ma
 }
 
 func TestGetOrCreateTCPTunnel_UnknownPort(t *testing.T) {
-	cfg := testConfigWithTCP(nil, map[int]config.TCPRouteConfig{})
+	cfg := testConfigWithTCP(map[int]config.TCPRouteConfig{})
 	m := NewManager(cfg)
 
 	_, err := m.GetOrCreateTCPTunnel(9999)
 
 	if err == nil {
-		t.Error("Expected error for unknown port")
+		t.Fatal("Expected error for unknown port")
 	}
 	expectedErr := "no TCP route configured for port 9999"
 	if err.Error() != expectedErr {
@@ -44,73 +36,31 @@ func TestGetOrCreateTCPTunnel_UnknownPort(t *testing.T) {
 	}
 }
 
-func TestGetOrCreateTCPTunnel_ReturnsExistingRunning(t *testing.T) {
-	tcpRoutes := map[int]config.TCPRouteConfig{
-		5432: {Context: "test", Namespace: "default", Service: "postgres", Port: 5432},
-	}
-	cfg := testConfigWithTCP(nil, tcpRoutes)
-	m := NewManager(cfg)
-
-	// Inject a running mock tunnel
-	existingTunnel := newMockTunnel(true)
-	m.tcpTunnels.byKey[5432] = existingTunnel
-
-	// Act
-	result, err := m.GetOrCreateTCPTunnel(5432)
-
-	// Assert
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	if result != existingTunnel {
-		t.Error("Expected to return the existing tunnel")
-	}
-	if got := existingTunnel.ActiveConns(); got != 1 {
-		t.Errorf("ActiveConns = %d, want 1: the tunnel is handed out acquired", got)
-	}
-}
-
-func TestGetOrCreateTCPTunnel_RemovesFailedTunnel(t *testing.T) {
-	tcpRoutes := map[int]config.TCPRouteConfig{
-		5432: {Context: "test", Namespace: "default", Service: "postgres", Port: 5432},
-	}
-	cfg := testConfigWithTCP(nil, tcpRoutes)
-	m := NewManager(cfg)
-
-	// Inject a failed mock tunnel (should be replaced)
-	failedTunnel := newMockTunnel(false)
-	failedTunnel.state = tunnel.StateFailed // Failed state should trigger replacement
-	m.tcpTunnels.byKey[5432] = failedTunnel
-
-	// Set up factory to return a new mock
-	factoryCalled := false
-	newTunnel := newMockTunnel(false)
-	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
-		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
-		factoryCalled = true
-		return newTunnel
-	}
-
-	// Pre-populate k8s client cache
+func TestGetOrCreateTCPTunnel_RouteTarget(t *testing.T) {
+	m := NewManager(testConfigWithTCP(map[int]config.TCPRouteConfig{
+		5432:  {Context: "test", Namespace: "databases", Service: "pg", Port: 5433},
+		27017: {Context: "test", Namespace: "mongo", Pod: "mongo-0", Port: 27018},
+	}))
 	m.clientFactory.InjectClient([]string{"/fake/kubeconfig"}, "test", nil, nil)
 
-	// Act
-	result, err := m.GetOrCreateTCPTunnel(5432)
+	got := map[string]config.K8sRouteConfig{}
+	m.tunnelFactory = func(hostname string, cfg config.K8sRouteConfig,
+		clientset kubernetes.Interface, restConfig *rest.Config, verbose bool) TunnelHandle {
+		got[hostname] = cfg
+		return newMockTunnel(false)
+	}
 
-	// Assert
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
+	for _, port := range []int{5432, 27017} {
+		if _, err := m.GetOrCreateTCPTunnel(port); err != nil {
+			t.Fatalf("GetOrCreateTCPTunnel(%d) error = %v", port, err)
+		}
 	}
-	if !factoryCalled {
-		t.Error("Expected factory to be called for new tunnel")
+
+	want := map[string]config.K8sRouteConfig{
+		"tcp:5432":  {Context: "test", Namespace: "databases", Service: "pg", Port: 5433, Scheme: "tcp"},
+		"tcp:27017": {Context: "test", Namespace: "mongo", Pod: "mongo-0", Port: 27018, Scheme: "tcp"},
 	}
-	if result != newTunnel {
-		t.Error("Expected to return a new tunnel, not the stopped one")
-	}
-	if got := newTunnel.ActiveConns(); got != 1 {
-		t.Errorf("ActiveConns = %d, want 1: the tunnel is handed out acquired", got)
-	}
-	if _, exists := m.tcpTunnels.byKey[5432]; !exists {
-		t.Error("Expected new tunnel to be stored in map")
+	if !maps.Equal(got, want) {
+		t.Errorf("tunnels created for %+v, want %+v", got, want)
 	}
 }
