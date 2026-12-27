@@ -1,55 +1,71 @@
 package tunnelmgr
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
+	"strings"
 	"time"
-
-	"github.com/atas/autotunnel/internal/tunnel"
 )
 
-func (m *Manager) GetOrCreateTunnel(hostname string, scheme string) (TunnelHandle, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if tun, ok := m.tunnels[hostname]; ok {
-		state := tun.State()
-		// Preserve tunnels that are idle, starting, or running
-		if state != tunnel.StateStopping && state != tunnel.StateFailed {
-			tun.Touch()
-			return tun, nil
-		}
-		// Only delete stopped/failed tunnels
-		delete(m.tunnels, hostname)
+// GetOrCreateTunnel returns the tunnel for a hostname, acquired: the caller must Release it.
+func (m *Manager) GetOrCreateTunnel(hostname string) (TunnelHandle, error) {
+	// static routes take priority, then try dynamic pattern matching
+	routeConfig, static := m.config.HTTPRoute(hostname)
+	if static {
+		hostname = strings.ToLower(hostname) // one tunnel per route, however its host is spelled
 	}
 
-	// static routes take priority, then try dynamic pattern matching
-	routeConfig, ok := m.config.HTTP.K8s.Routes[hostname]
-	if !ok {
-		if parsed, valid := ParseDynamicHostname(hostname, m.config.HTTP.K8s.DynamicHost, scheme); valid {
+	return m.tunnels.getOrCreate(hostname, func() (TunnelHandle, error) {
+		if !static {
+			parsed, ok := ParseDynamicHostname(hostname, m.config.HTTP.K8s.DynamicHost)
+			if !ok {
+				return nil, fmt.Errorf("no route configured for hostname: %s", hostname)
+			}
 			if allowed := m.config.HTTP.K8s.DynamicContexts; len(allowed) > 0 && !slices.Contains(allowed, parsed.Context) {
 				return nil, fmt.Errorf("context %q is not in dynamic_contexts", parsed.Context)
 			}
 			routeConfig = *parsed
-			ok = true
 			log.Printf("[dynamic] Resolved %s -> %s/%s:%d (context: %s)",
-				hostname, routeConfig.Namespace, routeConfig.Service+routeConfig.Pod, routeConfig.Port, routeConfig.Context)
+				hostname, routeConfig.Namespace, routeConfig.TargetDisplay(), routeConfig.Port, routeConfig.Context)
+		}
+
+		clientset, restConfig, err := m.clientFactory.GetClientForContext(m.config.HTTP.K8s.ResolvedKubeconfigs, routeConfig.Context)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get k8s client for context %s: %w", routeConfig.Context, err)
+		}
+
+		return m.tunnelFactory(hostname, routeConfig, clientset, restConfig, m.config.Verbose), nil
+	})
+}
+
+// startTimeout only guards against an API server that never answers. It leaves time for an exec
+// credential plugin that asks the user to log in. On a pod route that login is part of the
+// port-forward, so the shorter tunnel.PortForwardReadyTimeout applies.
+const startTimeout = 2 * time.Minute
+
+// RunningTunnel calls get, which returns an acquired tunnel, and starts that tunnel unless it is
+// running. If it failed after the manager handed it out, the manager has a replacement, so this
+// tries once more. The caller must Release the returned tunnel; on error there is none.
+func RunningTunnel(ctx context.Context, get func() (TunnelHandle, error)) (TunnelHandle, error) {
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+
+	for retried := false; ; retried = true {
+		tun, err := get()
+		if err != nil {
+			return nil, err
+		}
+		if err = tun.Start(ctx); err == nil {
+			return tun, nil
+		}
+		tun.Release()
+		if retried || !errors.Is(err, ErrTunnelFailed) {
+			return nil, err
 		}
 	}
-	if !ok {
-		return nil, fmt.Errorf("no route configured for hostname: %s", hostname)
-	}
-
-	clientset, restConfig, err := m.clientFactory.GetClientForContext(m.config.HTTP.K8s.ResolvedKubeconfigs, routeConfig.Context)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get k8s client for context %s: %w", routeConfig.Context, err)
-	}
-
-	tun := m.tunnelFactory(hostname, routeConfig, clientset, restConfig, m.config.HTTP.ListenAddr, m.config.Verbose)
-	m.tunnels[hostname] = tun
-
-	return tun, nil
 }
 
 func (m *Manager) idleCleanupLoop() {
@@ -69,55 +85,18 @@ func (m *Manager) idleCleanupLoop() {
 }
 
 func (m *Manager) cleanupIdleTunnels() {
-	m.cleanupIdleHTTPTunnels()
-	m.cleanupIdleTCPTunnels()
-}
-
-func (m *Manager) cleanupIdleHTTPTunnels() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	for hostname, tun := range m.tunnels {
-		// A tunnel with open connections is in use however long since its last request
-		if tun.IdleDuration() <= m.config.HTTP.IdleTimeout || tun.ActiveConns() > 0 {
-			continue
-		}
-		// Read once: a tunnel that finished starting between two reads would be dropped
-		// from the map without Stop, leaving its port-forward running
-		switch tun.State() {
-		case tunnel.StateRunning:
-			idleDur := tun.IdleDuration().Round(time.Second)
-			log.Printf("Tunnel stopped: %s://%s%s (idle for %v)",
-				tun.Scheme(), hostname, m.config.HTTP.ListenAddr, idleDur)
-			tun.Stop()
-			delete(m.tunnels, hostname)
-		case tunnel.StateStarting:
-		default:
-			// Never started or failed: no port-forward to stop, only a map entry.
-			// Dynamic hostnames are client-supplied, so these would pile up forever.
-			delete(m.tunnels, hostname)
-		}
-	}
-}
-
-func (m *Manager) cleanupIdleTCPTunnels() {
-	m.tcpTunnelsMu.Lock()
-	defer m.tcpTunnelsMu.Unlock()
+	m.tunnels.closeIdle(m.config.HTTP.IdleTimeout, func(hostname string, tun TunnelHandle) {
+		log.Printf("Tunnel stopped: %s (idle for %v)", hostname, tun.IdleDuration().Round(time.Second))
+	})
 
 	// TCP idle timeout falls back to HTTP idle timeout if not specified
 	tcpIdleTimeout := m.config.TCP.IdleTimeout
 	if tcpIdleTimeout == 0 {
 		tcpIdleTimeout = m.config.HTTP.IdleTimeout
 	}
-
-	for port, tunnel := range m.tcpTunnels {
-		if tunnel.IsRunning() && tunnel.ActiveConns() == 0 && tunnel.IdleDuration() > tcpIdleTimeout {
-			target := m.config.TCP.K8s.Routes[port]
-			idleDur := tunnel.IdleDuration().Round(time.Second)
-			log.Printf("Tunnel stopped: tcp://localhost:%d -> %s/%s (idle for %v)",
-				port, target.Namespace, target.TargetName(), idleDur)
-			tunnel.Stop()
-			delete(m.tcpTunnels, port)
-		}
-	}
+	m.tcpTunnels.closeIdle(tcpIdleTimeout, func(port int, tun TunnelHandle) {
+		target := m.config.TCP.K8s.Routes[port]
+		log.Printf("Tunnel stopped: tcp://localhost:%d -> %s/%s (idle for %v)",
+			port, target.Namespace, target.TargetDisplay(), tun.IdleDuration().Round(time.Second))
+	})
 }

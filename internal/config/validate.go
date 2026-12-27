@@ -36,20 +36,9 @@ func IsValidTargetHost(host string) bool {
 }
 
 // IsValidImageName checks if an image name is safe for use.
-// Rejects shell metacharacters to prevent command injection.
+// The regex allows no whitespace or shell metacharacters, which prevents command injection.
 func IsValidImageName(image string) bool {
-	if image == "" || len(image) > 256 {
-		return false
-	}
-	// Reject shell metacharacters
-	for _, c := range image {
-		if c == ';' || c == '|' || c == '&' || c == '$' || c == '`' ||
-			c == '(' || c == ')' || c == '\'' || c == '"' || c == ' ' ||
-			c == '\n' || c == '\t' {
-			return false
-		}
-	}
-	return imageNameRegex.MatchString(image)
+	return len(image) <= 256 && imageNameRegex.MatchString(image)
 }
 
 // validateLocalPort validates TCP local port: range, HTTP conflict, and duplicates
@@ -177,9 +166,6 @@ func (c *Config) validateTCP() error {
 		if route.Via.Create != nil {
 			if route.Via.Service != "" {
 				return fmt.Errorf("%s: via.create cannot be used with via.service", routeID)
-			}
-			if route.Via.Pod == "" {
-				return fmt.Errorf("%s: via.pod is required when using via.create", routeID)
 			}
 			if route.Via.Create.Image == "" {
 				return fmt.Errorf("%s: via.create.image is required", routeID)

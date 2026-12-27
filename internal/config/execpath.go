@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -59,19 +60,9 @@ func ExpandExecPath(additionalPaths []string) {
 
 	var newPaths []string
 
-	// Process additional paths from config (user-specified first)
-	for _, p := range additionalPaths {
+	// User-specified paths first
+	for _, p := range slices.Concat(additionalPaths, DefaultExecPaths()) {
 		p = expandTilde(p)
-		if _, err := os.Stat(p); err == nil {
-			if !existingPaths[p] {
-				newPaths = append(newPaths, p)
-				existingPaths[p] = true
-			}
-		}
-	}
-
-	// Process default paths
-	for _, p := range DefaultExecPaths() {
 		if _, err := os.Stat(p); err == nil {
 			if !existingPaths[p] {
 				newPaths = append(newPaths, p)
@@ -90,9 +81,9 @@ func ExpandExecPath(additionalPaths []string) {
 	}
 }
 
-// expandTilde expands ~ to the user's home directory
+// expandTilde expands ~ and ~/ to the user's home directory. ~name, another user's home, is left alone.
 func expandTilde(path string) string {
-	if len(path) > 0 && path[0] == '~' {
+	if path == "~" || strings.HasPrefix(path, "~/") {
 		home, err := os.UserHomeDir()
 		if err == nil {
 			return filepath.Join(home, path[1:])

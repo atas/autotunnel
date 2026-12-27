@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -9,7 +8,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/atas/autotunnel/internal/config"
 	"github.com/atas/autotunnel/internal/httpserver"
@@ -113,49 +111,25 @@ func run(configPath string, cfg *config.Config, configWatcher *watcher.ConfigWat
 		// Start servers
 		app.manager.Start()
 
-		serverErrChan := make(chan error, 1)
-
-		// Both bind before anything runs in the background, so a busy port is reported here, and
-		// a reload that is already waiting shuts down listeners that exist. HTTP is not bound if
-		// TCP failed, as it would only be shut down again.
-		if app.tcpServer != nil {
-			if err := app.tcpServer.Start(); err != nil {
-				serverErrChan <- fmt.Errorf("TCP server: %w", err)
-			}
-		}
-		if len(serverErrChan) == 0 {
-			if err := app.httpServer.Listen(); err != nil {
-				serverErrChan <- err
-			} else {
-				go func() {
-					if err := app.httpServer.Serve(); err != nil {
-						serverErrChan <- err
-					}
-				}()
-			}
-		}
-
-		// Wait for signal or config reload
+		startErr := app.listen()
 		shouldExit := false
-		var startErr error
-		select {
-		case sig := <-sigChan:
-			log.Printf("Received signal %v, shutting down...", sig)
-			shouldExit = true
+		if startErr == nil {
+			go app.httpServer.Serve()
 
-		case startErr = <-serverErrChan:
+			// Wait for signal or config reload
+			select {
+			case sig := <-sigChan:
+				log.Printf("Received signal %v, shutting down...", sig)
+				shouldExit = true
 
-		case <-getReloadChan(configWatcher):
-			log.Println("Config changed, restarting...")
-			if len(serverErrChan) == 0 {
+			case <-getReloadChan(configWatcher):
+				log.Println("Config changed, restarting...")
 				fallback = app.cfg
 			}
 		}
 
 		// Shutdown current instance
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		shutdownApp(app, ctx)
-		cancel()
+		shutdownApp(app)
 
 		if shouldExit {
 			return nil
@@ -173,9 +147,6 @@ func run(configPath string, cfg *config.Config, configWatcher *watcher.ConfigWat
 				log.Printf("Failed to start with new config: %v (trying the newer config)", startErr)
 			}
 		}
-
-		// Small delay before restart to let ports release
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -201,31 +172,28 @@ func initializeApp(cfg *config.Config) *appComponents {
 	}
 
 	manager := tunnelmgr.NewManager(cfg)
-	httpServer := httpserver.NewServer(cfg, manager)
-
-	var tcpServer *tcpserver.Server
-	if len(cfg.TCP.K8s.Routes) > 0 || len(cfg.TCP.K8s.Jump) > 0 {
-		tcpServer = tcpserver.NewServer(cfg, manager)
-	}
-
 	return &appComponents{
 		cfg:        cfg,
 		manager:    manager,
-		httpServer: httpServer,
-		tcpServer:  tcpServer,
+		httpServer: httpserver.NewServer(cfg, manager),
+		tcpServer:  tcpserver.NewServer(cfg, manager),
 	}
 }
 
-func shutdownApp(app *appComponents, ctx context.Context) {
+// listen binds the TCP ports and then the HTTP port, before anything runs in the background, so
+// that a busy port is reported here, and a reload that is already waiting shuts down listeners
+// that exist. HTTP is not bound if TCP failed, as it would only be shut down again.
+func (app *appComponents) listen() error {
+	if err := app.tcpServer.Start(); err != nil {
+		return fmt.Errorf("TCP server: %w", err)
+	}
+	return app.httpServer.Listen()
+}
+
+func shutdownApp(app *appComponents) {
 	// HTTP first - stop accepting connections before tearing down tunnels
-	if err := app.httpServer.Shutdown(ctx); err != nil {
-		log.Printf("Error during HTTP server shutdown: %v", err)
-	}
-
-	if app.tcpServer != nil {
-		app.tcpServer.Shutdown()
-	}
-
+	app.httpServer.Shutdown()
+	app.tcpServer.Shutdown()
 	app.manager.Shutdown()
 }
 

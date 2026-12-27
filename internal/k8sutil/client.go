@@ -14,9 +14,9 @@ import (
 
 // ClientFactory creates and caches Kubernetes clients per kubeconfig list and context
 type ClientFactory struct {
-	clients   map[string]*cachedClient
-	clientsMu sync.RWMutex
-	verbose   bool
+	mu      sync.Mutex
+	clients map[string]*cachedClient
+	verbose bool
 }
 
 type cachedClient struct {
@@ -70,19 +70,9 @@ func (f *ClientFactory) GetClientForContext(kubeconfigPaths []string, contextNam
 	// Taken before loading: a write during the load only causes one more rebuild next time
 	fingerprint := kubeconfigFingerprint(paths)
 
-	// Fast path: check cache
-	f.clientsMu.RLock()
-	if client, ok := f.clients[key]; ok && client.fingerprint == fingerprint {
-		f.clientsMu.RUnlock()
-		return client.clientset, client.restConfig, nil
-	}
-	f.clientsMu.RUnlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	// Slow path: create client
-	f.clientsMu.Lock()
-	defer f.clientsMu.Unlock()
-
-	// Double-check after acquiring write lock
 	if client, ok := f.clients[key]; ok && client.fingerprint == fingerprint {
 		return client.clientset, client.restConfig, nil
 	}
@@ -94,6 +84,9 @@ func (f *ClientFactory) GetClientForContext(kubeconfigPaths []string, contextNam
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to build REST config for context %s: %w", contextName, err)
 	}
+	// Each jump connection makes two API calls, and the default of 5/s delays a connection pool by seconds
+	restConfig.QPS = 50
+	restConfig.Burst = 100
 
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
@@ -113,21 +106,14 @@ func (f *ClientFactory) GetClientForContext(kubeconfigPaths []string, contextNam
 	return clientset, restConfig, nil
 }
 
-// Clear clears all cached clients (for shutdown)
-func (f *ClientFactory) Clear() {
-	f.clientsMu.Lock()
-	f.clients = make(map[string]*cachedClient)
-	f.clientsMu.Unlock()
-}
-
 // InjectClient adds a pre-configured client for a kubeconfig list and context (for testing)
 func (f *ClientFactory) InjectClient(kubeconfigPaths []string, contextName string, clientset *kubernetes.Clientset, restConfig *rest.Config) {
 	paths := newLoadingRules(kubeconfigPaths).GetLoadingPrecedence()
-	f.clientsMu.Lock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.clients[clientKey(paths, contextName)] = &cachedClient{
 		clientset:   clientset,
 		restConfig:  restConfig,
 		fingerprint: kubeconfigFingerprint(paths),
 	}
-	f.clientsMu.Unlock()
 }

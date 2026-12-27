@@ -61,9 +61,7 @@ clean: ## Clean build artifacts
 ## KIND Cluster (Docker-based)
 
 kind-up: ## Start KIND cluster in Docker (for debugging)
-	docker compose -f tests/integration/docker-compose.test.yml up -d kind
-	@echo "Waiting for cluster to be healthy..."
-	@until docker compose -f tests/integration/docker-compose.test.yml exec kind kubectl --kubeconfig=/output/kubeconfig get nodes >/dev/null 2>&1; do sleep 2; done
+	docker compose -f tests/integration/docker-compose.test.yml up -d --wait kind
 	@docker compose -f tests/integration/docker-compose.test.yml exec kind cat /output/kubeconfig > $(KUBECONFIG)
 	@echo "KIND cluster ready!"
 

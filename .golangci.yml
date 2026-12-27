@@ -21,7 +21,6 @@ linters:
         - (net.Listener).Close
         - (*crypto/tls.Conn).Close
         - (*github.com/fsnotify/fsnotify.Watcher).Close
-        - (*github.com/atas/autotunnel/internal/httpserver.muxListener).Close
         - os.Setenv
         - os.Unsetenv
         - fmt.Fprintf
@@ -36,6 +35,10 @@ linters:
         - "-ST1023"  # Should omit type from declaration
         - "-QF1008"  # Could remove embedded field from selector
         - "-QF1011"  # Could omit type from declaration
+
+formatters:
+  enable:
+    - gofmt
 
 run:
   timeout: 3m
