@@ -3,6 +3,7 @@ package k8sutil
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,9 +30,16 @@ func ResolveServicePort(svc *corev1.Service, port int) (targetPort int, portName
 	return port, ""
 }
 
-// ResolveNamedPort finds a container port by name in a pod spec
+// ResolveNamedPort finds a container port by name in a pod spec. As in Kubernetes, native sidecars
+// (init containers that always restart) count too.
 func ResolveNamedPort(pod *corev1.Pod, portName string) (int, error) {
-	for _, container := range pod.Spec.Containers {
+	containers := slices.Clone(pod.Spec.Containers)
+	for _, c := range pod.Spec.InitContainers {
+		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			containers = append(containers, c)
+		}
+	}
+	for _, container := range containers {
 		for _, port := range container.Ports {
 			if port.Name == portName {
 				return int(port.ContainerPort), nil

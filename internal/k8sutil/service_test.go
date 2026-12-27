@@ -91,6 +91,32 @@ func TestResolveNamedPort_MultipleContainers(t *testing.T) {
 	}
 }
 
+func TestResolveNamedPort_InitContainers(t *testing.T) {
+	ports := func(name string, port int32) []corev1.ContainerPort {
+		return []corev1.ContainerPort{{Name: name, ContainerPort: port}}
+	}
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "setup", Ports: ports("setup", 7000)},
+				{Name: "setup-once", Ports: ports("once", 7001), RestartPolicy: new(corev1.ContainerRestartPolicyNever)},
+				{Name: "auth", Ports: ports("proxy", 4180), RestartPolicy: new(corev1.ContainerRestartPolicyAlways)},
+			},
+			Containers: []corev1.Container{{Name: "main", Ports: ports("http", 8080)}},
+		},
+	}
+
+	port, err := ResolveNamedPort(pod, "proxy")
+	if err != nil || port != 4180 {
+		t.Errorf("native sidecar: ResolveNamedPort() = %d, %v, want 4180", port, err)
+	}
+	for _, name := range []string{"setup", "once"} {
+		if port, err := ResolveNamedPort(pod, name); err == nil {
+			t.Errorf("ordinary init container: ResolveNamedPort(%q) = %d, want an error", name, port)
+		}
+	}
+}
+
 func TestResolveNamedPort_EmptyContainers(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "empty-pod"},
