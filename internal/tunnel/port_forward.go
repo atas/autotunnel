@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,9 +9,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/atas/autotunnel/internal/k8sutil"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/httpstream" //nolint:staticcheck // client-go's portforward still takes these types
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
@@ -231,6 +234,8 @@ func (t *Tunnel) failForward(stopChan chan struct{}, err error) {
 // refused the connection. client-go does that before it closes the local connection, and
 // ForwardPorts returns some time after. So the tunnel has to fail on the close, or a client
 // that comes back at once gets the same dying tunnel. Closing it after a stop is ignored.
+//
+// A backend that reset one forwarded connection is not such a case, see errorStream.
 type streamWatchingDialer struct {
 	httpstream.Dialer
 	onDead func(error)
@@ -253,11 +258,40 @@ func (c streamWatchingConn) CreateStream(headers http.Header) (httpstream.Stream
 	stream, err := c.Connection.CreateStream(headers)
 	if err != nil {
 		c.onDead(fmt.Errorf("port forward stream failed: %w", err))
+		return nil, err
 	}
-	return stream, err
+	if headers.Get(corev1.StreamType) == corev1.StreamTypeError {
+		return &errorStream{Stream: stream}, nil
+	}
+	return stream, nil
 }
 
 func (c streamWatchingConn) Close() error {
 	c.onDead(portforward.ErrLostConnectionToPod)
 	return c.Connection.Close()
+}
+
+// errorStream is where the far end reports how one forwarded connection failed. client-go closes
+// the whole port-forward on any message, so this hides the ones that say the backend reset the
+// connection: the pod is there, and the other connections are fine. If the reset came from a
+// dying pod, the next connection is refused, and that message ends the port-forward.
+type errorStream struct {
+	httpstream.Stream
+	message *bytes.Reader // set by the first Read
+}
+
+func (s *errorStream) Read(p []byte) (int, error) {
+	if s.message == nil {
+		message, err := io.ReadAll(s.Stream)
+		if err != nil {
+			return 0, err
+		}
+		// The container runtime puts the errno text last. Elsewhere in the message it can
+		// belong to something else, such as a failed connect.
+		if text := string(message); strings.HasSuffix(text, "connection reset by peer") || strings.HasSuffix(text, "broken pipe") {
+			message = nil
+		}
+		s.message = bytes.NewReader(message)
+	}
+	return s.message.Read(p)
 }

@@ -38,7 +38,7 @@ type fakeAPIServer struct {
 	dialDelay     atomic.Int64 // nanoseconds before each SPDY upgrade
 	rejectStreams atomic.Bool  // reset new streams, as a dying connection does
 	quietBackend  atomic.Bool  // accept connections, never send a byte
-	podGone       atomic.Bool  // report an error for each connection, as the kubelet does after a pod restart
+	connError     atomic.Value // string: what the kubelet reports for each new connection, which then ends
 	dials         atomic.Int64
 
 	onServiceGet func(r *http.Request) // runs before each service lookup is answered
@@ -131,13 +131,13 @@ func (f *fakeAPIServer) portForward(w http.ResponseWriter, r *http.Request) {
 			return
 		case s := <-streams:
 			if s.Headers().Get(corev1.StreamType) == corev1.StreamTypeError {
-				if f.podGone.Load() {
-					_, _ = s.Write([]byte("container not running"))
+				if msg, _ := f.connError.Load().(string); msg != "" {
+					_, _ = s.Write([]byte(msg))
 				}
 				s.Close() // closing it empty means "no error" to client-go
 				continue
 			}
-			if f.podGone.Load() {
+			if msg, _ := f.connError.Load().(string); msg != "" {
 				s.Close()
 				continue
 			}
@@ -211,6 +211,21 @@ func dialTunnel(t *testing.T, tun *Tunnel) net.Conn {
 	return conn
 }
 
+func expectEcho(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "ping" {
+		t.Errorf("got %q", buf)
+	}
+}
+
 func TestFakeAPIServer_ForwardsTraffic(t *testing.T) {
 	f := newFakeAPIServer(t)
 	tun := f.newTunnel()
@@ -226,18 +241,7 @@ func TestFakeAPIServer_ForwardsTraffic(t *testing.T) {
 		t.Errorf("logs = %q, want %q", logs.String(), want)
 	}
 
-	conn := dialTunnel(t, tun)
-	if _, err := conn.Write([]byte("ping")); err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(conn, buf); err != nil {
-		t.Fatal(err)
-	}
-	if string(buf) != "ping" {
-		t.Errorf("got %q", buf)
-	}
+	expectEcho(t, dialTunnel(t, tun))
 }
 
 // A handler holding a stale handle must not bring a failed tunnel back, and a
@@ -540,7 +544,7 @@ func TestTunnel_StreamFailureMarksTunnelFailed(t *testing.T) {
 // or it is handed the same dying port-forward again.
 func TestTunnel_FailedBeforeClientSeesPodGone(t *testing.T) {
 	f := newFakeAPIServer(t)
-	f.podGone.Store(true)
+	f.connError.Store("container not running")
 
 	for range 20 { // a race: without the fix, some attempts still get it right
 		tun := f.newTunnel()
@@ -559,6 +563,40 @@ func TestTunnel_FailedBeforeClientSeesPodGone(t *testing.T) {
 		if state != StateFailed {
 			t.Fatalf("state = %v when the client's connection ended, want %v", state, StateFailed)
 		}
+	}
+}
+
+// A backend that resets one connection says nothing about the others in the same tunnel.
+func TestTunnel_BackendResetEndsOnlyItsConnection(t *testing.T) {
+	const prefix = "error forwarding port 80 to pod x, uid : failed to execute portforward in network namespace " +
+		`"/var/run/netns/cni-x": `
+	for _, reason := range []string{
+		"read tcp4 127.0.0.1:41000->127.0.0.1:80: read: connection reset by peer",
+		"write tcp4 127.0.0.1:41000->127.0.0.1:80: write: broken pipe",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			f := newFakeAPIServer(t)
+			tun := f.newTunnel()
+			if err := tun.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			defer tun.Stop()
+
+			other := dialTunnel(t, tun)
+			expectEcho(t, other)
+
+			f.connError.Store(prefix + reason)
+			conn := dialTunnel(t, tun)
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("read = %v, want the connection to end", err)
+			}
+
+			if got := tun.State(); got != StateRunning {
+				t.Errorf("state = %v, want %v", got, StateRunning)
+			}
+			expectEcho(t, other)
+		})
 	}
 }
 
@@ -587,14 +625,7 @@ func TestTunnel_QuietBackendKeepsTunnelRunning(t *testing.T) {
 	}
 
 	f.quietBackend.Store(false)
-	echo := dialTunnel(t, tun)
-	if _, err := echo.Write([]byte("x")); err != nil {
-		t.Fatal(err)
-	}
-	_ = echo.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.ReadFull(echo, make([]byte, 1)); err != nil {
-		t.Errorf("tunnel stopped forwarding after a quiet connection: %v", err)
-	}
+	expectEcho(t, dialTunnel(t, tun))
 }
 
 func TestTunnel_AcquireRelease(t *testing.T) {
