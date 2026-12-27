@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -121,27 +122,33 @@ func echoRoundTrip(localPort int, data string) error {
 	return nil
 }
 
-// get requests / from the proxy with the given Host header.
-func get(t *testing.T, host string) (int, string) {
-	t.Helper()
+// request gets / from the proxy with the given Host header.
+func request(host string) (int, string, error) {
 	req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
 	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
+		return 0, "", err
 	}
 	req.Host = host
 
 	client := &http.Client{Timeout: testTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("Request to %s failed: %v", host, err)
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body), err
+}
+
+// get is request for the test's own goroutine: it ends the test if the request fails.
+func get(t *testing.T, host string) (int, string) {
+	t.Helper()
+	status, body, err := request(host)
 	if err != nil {
-		t.Fatalf("Failed to read the response from %s: %v", host, err)
+		t.Fatalf("Request to %s failed: %v", host, err)
 	}
-	return resp.StatusCode, string(body)
+	return status, body
 }
 
 // deletePod deletes a pod left over from an earlier run, waiting until it is gone, and again
@@ -456,36 +463,14 @@ func TestConcurrentRequestsSameHost(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-	numRequests := 50
 	var wg sync.WaitGroup
-
-	for i := 0; i < numRequests; i++ {
-		wg.Add(1)
-		go func(reqNum int) {
-			defer wg.Done()
-
-			req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-			if err != nil {
-				t.Errorf("request %d: failed to create: %v", reqNum, err)
-				return
+	for i := range 50 {
+		wg.Go(func() {
+			if status, _, err := request("nginx.test"); err != nil || status != http.StatusOK {
+				t.Errorf("request %d: status = %d, err = %v, want %d", i, status, err, http.StatusOK)
 			}
-			req.Host = "nginx.test"
-
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Errorf("request %d: failed: %v", reqNum, err)
-				return
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				t.Errorf("request %d: status = %d, want %d", reqNum, resp.StatusCode, http.StatusOK)
-				return
-			}
-		}(i)
+		})
 	}
-
 	wg.Wait()
 }
 
@@ -698,40 +683,16 @@ func TestConcurrentRequestsDifferentHosts(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	client := &http.Client{Timeout: testTimeout}
-	hosts := []string{"nginx.test", "echo.test", "api.test"}
-	requestsPerHost := 10
-
 	var wg sync.WaitGroup
-
-	for _, host := range hosts {
-		for i := 0; i < requestsPerHost; i++ {
-			wg.Add(1)
-			go func(h string, reqNum int) {
-				defer wg.Done()
-
-				req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
-				if err != nil {
-					t.Errorf("%s request %d: failed to create: %v", h, reqNum, err)
-					return
+	for _, host := range []string{"nginx.test", "echo.test", "api.test"} {
+		for i := range 10 {
+			wg.Go(func() {
+				if status, _, err := request(host); err != nil || status != http.StatusOK {
+					t.Errorf("%s request %d: status = %d, err = %v, want %d", host, i, status, err, http.StatusOK)
 				}
-				req.Host = h
-
-				resp, err := client.Do(req)
-				if err != nil {
-					t.Errorf("%s request %d: failed: %v", h, reqNum, err)
-					return
-				}
-				defer resp.Body.Close()
-
-				if resp.StatusCode != http.StatusOK {
-					t.Errorf("%s request %d: status = %d", h, reqNum, resp.StatusCode)
-					return
-				}
-			}(host, i)
+			})
 		}
 	}
-
 	wg.Wait()
 }
 
@@ -1357,6 +1318,18 @@ func TestJumpNetcatFallback(t *testing.T) {
 	t.Logf("Successfully connected using nc fallback (socat not available in busybox)")
 }
 
+// expectJumpFailure checks that autotunnel ends a connection it can't forward.
+func expectJumpFailure(t *testing.T, localPort int) {
+	t.Helper()
+	err := echoRoundTrip(localPort, "This should fail!\n")
+	if err == nil {
+		t.Error("Unexpectedly got the data back")
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("The client was left hanging: %v", err)
+	}
+}
+
 // TestJumpTargetUnreachable tests graceful error handling when target is unreachable
 func TestJumpTargetUnreachable(t *testing.T) {
 	t.Log("Testing error handling when jump target DNS fails")
@@ -1373,37 +1346,7 @@ func TestJumpTargetUnreachable(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	// Connection should be accepted but then fail when trying to reach target
-	conn, err := net.DialTimeout("tcp", "localhost:19303", testTimeout)
-	if err != nil {
-		// Connection may be rejected immediately - that's acceptable error handling
-		t.Logf("Connection rejected (acceptable): %v", err)
-		return
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	testData := []byte("This should fail!\n")
-	if _, err := conn.Write(testData); err != nil {
-		// Write failure is acceptable - connection failed
-		t.Logf("Write failed as expected: %v", err)
-		return
-	}
-
-	// Try to read - should either timeout, fail, or return EOF
-	response := make([]byte, len(testData))
-	_, err = io.ReadFull(conn, response)
-	if err != nil {
-		// Expected: read failure due to unreachable target
-		t.Logf("Read failed as expected (target unreachable): %v", err)
-		return
-	}
-
-	// If we somehow got data back, that's unexpected
-	t.Errorf("Unexpectedly received data from unreachable target: %q", string(response))
+	expectJumpFailure(t, 19303)
 }
 
 // TestJumpPodReadyTimeout tests error handling when auto-created pod never becomes ready
@@ -1431,46 +1374,11 @@ func TestJumpPodReadyTimeout(t *testing.T) {
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
-	// TCP connection will be accepted by the listener, but the actual jump
-	// connection should fail when trying to use it (after pod ready timeout).
-	startTime := time.Now()
-	conn, err := net.DialTimeout("tcp", "localhost:19304", 30*time.Second)
-	if err != nil {
-		// Connection may be rejected immediately - that's acceptable error handling
-		elapsed := time.Since(startTime)
-		t.Logf("Connection rejected (acceptable): %v after %v", err, elapsed)
-		return
+	start := time.Now()
+	expectJumpFailure(t, 19304)
+	if elapsed := time.Since(start); elapsed < podReadyTimeout {
+		t.Errorf("Connection ended after %v, before the pod ready timeout of %v", elapsed, podReadyTimeout)
 	}
-	defer conn.Close()
-
-	// Set a deadline that accounts for the pod ready timeout plus some buffer
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		t.Fatalf("Failed to set deadline: %v", err)
-	}
-
-	// Try to write data - this will trigger the jump handler which will
-	// attempt to create the pod and wait for it to become ready
-	testData := []byte("This should fail due to pod not being ready!\n")
-	if _, err := conn.Write(testData); err != nil {
-		elapsed := time.Since(startTime)
-		t.Logf("Write failed as expected after %v: %v", elapsed, err)
-		verifyPodState(t, podName)
-		return
-	}
-
-	// Try to read - should fail due to connection being closed after pod ready timeout
-	response := make([]byte, len(testData))
-	_, err = io.ReadFull(conn, response)
-	elapsed := time.Since(startTime)
-
-	if err != nil {
-		// Expected: read failure due to pod creation timeout
-		t.Logf("Read failed as expected after %v: %v", elapsed, err)
-	} else {
-		t.Errorf("Unexpectedly received data from unreachable pod: %q", string(response))
-	}
-
-	verifyPodState(t, podName)
 }
 
 // TestConfigHotReload tests that config file changes are automatically detected and applied
@@ -1522,16 +1430,4 @@ func TestConfigHotReload(t *testing.T) {
 			t.Errorf("Expected 200 for original route after reload, got %d", status)
 		}
 	})
-}
-
-// verifyPodState checks and logs the state of the test pod
-func verifyPodState(t *testing.T, podName string) {
-	t.Helper()
-	checkPodCmd := exec.Command("kubectl", "get", "pod", podName, "-n", testNamespace, "-o", "jsonpath={.status.phase}")
-	output, checkErr := checkPodCmd.Output()
-	if checkErr == nil {
-		t.Logf("Pod exists in state: %s (will be cleaned up)", string(output))
-	} else {
-		t.Logf("Pod may not have been created or was already cleaned up")
-	}
 }
