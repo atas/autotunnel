@@ -5,6 +5,7 @@ import (
 	"log"
 )
 
+// GetOrCreateTCPTunnel returns the tunnel for a TCP route, acquired: the caller must Release it.
 func (m *Manager) GetOrCreateTCPTunnel(localPort int) (TunnelHandle, error) {
 	return m.tcpTunnels.getOrCreate(localPort, func() (TunnelHandle, error) {
 		routeConfig, ok := m.config.TCP.K8s.Routes[localPort]

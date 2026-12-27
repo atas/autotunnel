@@ -65,8 +65,8 @@ func TestGetOrCreateTCPTunnel_ReturnsExistingRunning(t *testing.T) {
 	if result != existingTunnel {
 		t.Error("Expected to return the existing tunnel")
 	}
-	if !existingTunnel.wasTouched() {
-		t.Error("Expected Touch() to be called on existing tunnel")
+	if got := existingTunnel.ActiveConns(); got != 1 {
+		t.Errorf("ActiveConns = %d, want 1: the tunnel is handed out acquired", got)
 	}
 }
 
@@ -106,6 +106,9 @@ func TestGetOrCreateTCPTunnel_RemovesFailedTunnel(t *testing.T) {
 	}
 	if result != newTunnel {
 		t.Error("Expected to return a new tunnel, not the stopped one")
+	}
+	if got := newTunnel.ActiveConns(); got != 1 {
+		t.Errorf("ActiveConns = %d, want 1: the tunnel is handed out acquired", got)
 	}
 	if _, exists := m.tcpTunnels.byKey[5432]; !exists {
 		t.Error("Expected new tunnel to be stored in map")

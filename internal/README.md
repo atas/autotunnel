@@ -354,8 +354,8 @@ sequenceDiagram
         pf->>tun: state = StateIdle
     end
 
-    caller->>ops: Touch()
-    Note over ops: Update lastAccess time
+    caller->>ops: Release()
+    Note over ops: Ends the manager's Acquire(), updates lastAccess time
 
     caller->>ops: IdleDuration()
     ops-->>caller: time since lastAccess
@@ -369,7 +369,7 @@ sequenceDiagram
 |------|---------|
 | `tunnel.go` | `Tunnel` struct, state machine, `Start()`/`Stop()`/`awaitReady()` |
 | `port_forward.go` | `startPortForward()`, `discoverTargetPod()`, `createPortForwarder()`, `waitForReady()` - uses `k8sutil` for resolution |
-| `operations.go` | `Touch()`, `Acquire()`, `Release()`, `IdleDuration()`, `LocalPort()`, `Scheme()`, accessor methods |
+| `operations.go` | `Acquire()`, `Release()`, `IdleDuration()`, `LocalPort()`, `Scheme()`, accessor methods |
 
 ---
 
@@ -403,13 +403,15 @@ sequenceDiagram
     ops->>cf: GetClientForContext(paths, ctx)
     cf-->>ops: clientset, restConfig
     ops->>tun: tunnelFactory(...)
-    ops-->>caller: TunnelHandle
+    ops->>tun: Acquire()
+    ops-->>caller: TunnelHandle, which the caller has to Release()
 
     caller->>tcp_ops: GetOrCreateTCPTunnel(port)
     tcp_ops->>tcp_ops: Check tcpTunnels map
     tcp_ops->>cf: GetClientForContext(paths, ctx)
     tcp_ops->>tun: tunnelFactory(...)
-    tcp_ops-->>caller: TunnelHandle
+    tcp_ops->>tun: Acquire()
+    tcp_ops-->>caller: TunnelHandle, which the caller has to Release()
 
     loop Every 30 seconds
         ops->>ops: cleanupIdleTunnels()

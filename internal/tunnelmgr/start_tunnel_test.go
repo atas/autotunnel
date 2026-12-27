@@ -60,6 +60,7 @@ func TestStartTunnel(t *testing.T) {
 				if tt.againErr != nil {
 					return nil, tt.againErr
 				}
+				next.Acquire() // as the manager does
 				return next, nil
 			})
 

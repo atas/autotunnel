@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/atas/autotunnel/internal/config"
 )
@@ -41,24 +40,6 @@ func TestTunnel_Scheme(t *testing.T) {
 	}
 }
 
-func TestTunnel_Touch_IdleDuration(t *testing.T) {
-	tunnel := &Tunnel{lastAccess: time.Now().Add(-1 * time.Hour)}
-
-	// Verify it's been idle for approximately 1 hour
-	idle := tunnel.IdleDuration()
-	if idle < 59*time.Minute || idle > 61*time.Minute {
-		t.Errorf("IdleDuration() = %v, expected approximately 1 hour", idle)
-	}
-
-	// Touch should reset the idle duration
-	tunnel.Touch()
-
-	idle = tunnel.IdleDuration()
-	if idle > 100*time.Millisecond {
-		t.Errorf("After Touch(), IdleDuration() = %v, expected < 100ms", idle)
-	}
-}
-
 type testError struct {
 	msg string
 }
@@ -67,31 +48,21 @@ func (e *testError) Error() string {
 	return e.msg
 }
 
-func TestTunnel_ConcurrentTouchCalls(t *testing.T) {
+func TestTunnel_ConcurrentAcquireRelease(t *testing.T) {
 	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, false)
 
 	var wg sync.WaitGroup
-	const goroutines = 100
-
-	// Concurrent Touch and IdleDuration calls
-	for range goroutines {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			tunnel.Touch()
-		}()
-		go func() {
-			defer wg.Done()
+	for range 100 {
+		wg.Go(func() {
+			tunnel.Acquire()
 			_ = tunnel.IdleDuration()
-		}()
+			tunnel.Release()
+		})
 	}
-
 	wg.Wait()
 
-	// After all touches, idle duration should be very small
-	idle := tunnel.IdleDuration()
-	if idle > 100*time.Millisecond {
-		t.Errorf("After concurrent touches, IdleDuration() = %v, expected < 100ms", idle)
+	if got := tunnel.ActiveConns(); got != 0 {
+		t.Errorf("ActiveConns = %d, want 0", got)
 	}
 }
 

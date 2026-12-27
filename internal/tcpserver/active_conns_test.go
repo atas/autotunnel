@@ -65,6 +65,7 @@ type seqManager struct {
 func (m *seqManager) GetOrCreateTCPTunnel(int) (tunnelmgr.TunnelHandle, error) {
 	t := m.tunnels[min(m.calls, len(m.tunnels)-1)]
 	m.calls++
+	t.Acquire()
 	return t, nil
 }
 

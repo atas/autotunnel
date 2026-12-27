@@ -21,7 +21,6 @@ type mockTunnel struct {
 	mu           sync.RWMutex
 	running      bool
 	stopped      bool
-	touched      bool
 	localPort    int
 	scheme       string
 	idleDuration time.Duration
@@ -68,15 +67,17 @@ func (m *mockTunnel) Scheme() string {
 	return m.scheme
 }
 
-func (m *mockTunnel) Touch() {
+func (m *mockTunnel) Acquire() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.touched = true
+	m.activeConns++
 }
 
-func (m *mockTunnel) Acquire() {}
-
-func (m *mockTunnel) Release() {}
+func (m *mockTunnel) Release() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activeConns--
+}
 
 func (m *mockTunnel) ActiveConns() int {
 	m.mu.RLock()
@@ -101,12 +102,6 @@ func (m *mockTunnel) MarkFailed(err error) {
 	defer m.mu.Unlock()
 	m.running = false
 	m.state = tunnel.StateFailed
-}
-
-func (m *mockTunnel) wasTouched() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.touched
 }
 
 func (m *mockTunnel) wasStopped() bool {
@@ -163,8 +158,8 @@ func TestGetOrCreateTunnel_ReturnsExistingRunning(t *testing.T) {
 	if result != existingTunnel {
 		t.Error("Expected to return the existing tunnel")
 	}
-	if !existingTunnel.wasTouched() {
-		t.Error("Expected Touch() to be called on existing tunnel")
+	if got := existingTunnel.ActiveConns(); got != 1 {
+		t.Errorf("ActiveConns = %d, want 1: the tunnel is handed out acquired", got)
 	}
 }
 
@@ -204,6 +199,9 @@ func TestGetOrCreateTunnel_RemovesFailedTunnel(t *testing.T) {
 	}
 	if result != newTunnel {
 		t.Error("Expected to return a new tunnel, not the stopped one")
+	}
+	if got := newTunnel.ActiveConns(); got != 1 {
+		t.Errorf("ActiveConns = %d, want 1: the tunnel is handed out acquired", got)
 	}
 	if _, exists := m.tunnels.byKey["test.localhost"]; !exists {
 		t.Error("Expected new tunnel to be stored in map")

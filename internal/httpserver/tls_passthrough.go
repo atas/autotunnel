@@ -54,7 +54,6 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusNotFound, fmt.Sprintf("No service configured for host: %s", sni))
 		return
 	}
-	tunnel.Acquire()
 	defer func() { tunnel.Release() }() // the tunnel in use when it returns
 
 	startCtx, cancel := context.WithTimeout(s.ctx, TLSTunnelStartTimeout)
@@ -64,8 +63,6 @@ func (s *Server) handleTLSConnection(conn *peekConn) {
 		s.sendTLSErrorPage(conn.Conn, hello, sni, http.StatusBadGateway, fmt.Sprintf("Failed to start tunnel: %v", err))
 		return
 	}
-
-	tunnel.Touch()
 
 	backendAddr := fmt.Sprintf("127.0.0.1:%d", tunnel.LocalPort())
 	backendConn, err := net.DialTimeout("tcp", backendAddr, TLSBackendDialTimeout)

@@ -107,7 +107,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tunnel.Acquire()
 	defer func() { tunnel.Release() }() // the tunnel in use when it returns
 
 	if tunnel, err = tunnelmgr.StartTunnel(r.Context(), tunnel, getTunnel); err != nil {
@@ -115,8 +114,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Failed to start tunnel: %v", err), http.StatusBadGateway)
 		return
 	}
-
-	tunnel.Touch()
 
 	proxyErr := s.proxyRequest(w, r, host, tunnel)
 	if proxyErr == nil {
@@ -160,15 +157,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	tunnel.Release()
 	tunnel = next
-	tunnel.Acquire()
 
 	if tunnel, err = tunnelmgr.StartTunnel(r.Context(), tunnel, getTunnel); err != nil {
 		log.Printf("[http] [%s] Retry failed to start tunnel: %v", host, err)
 		http.Error(w, fmt.Sprintf("Failed to start tunnel: %v", err), http.StatusBadGateway)
 		return
 	}
-
-	tunnel.Touch()
 
 	if retryErr := s.proxyRequest(w, r, host, tunnel); retryErr != nil {
 		// Retry also failed, send error to client

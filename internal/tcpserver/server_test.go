@@ -22,7 +22,11 @@ type mockManager struct {
 }
 
 func (m *mockManager) GetOrCreateTCPTunnel(port int) (tunnelmgr.TunnelHandle, error) {
-	return m.tunnelToReturn, m.errorToReturn
+	if m.errorToReturn != nil {
+		return nil, m.errorToReturn
+	}
+	m.tunnelToReturn.Acquire() // as the real manager does
+	return m.tunnelToReturn, nil
 }
 
 func (m *mockManager) GetClientForContext(kubeconfigPaths []string, contextName string) (*kubernetes.Clientset, *rest.Config, error) {

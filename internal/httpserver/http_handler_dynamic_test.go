@@ -326,6 +326,7 @@ func (m *dynamicManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHan
 		tun = &mockTunnel{running: true, localPort: m.port, scheme: route.Scheme}
 		m.tunnels[hostname] = tun
 	}
+	tun.Acquire()
 	return tun, nil
 }
 

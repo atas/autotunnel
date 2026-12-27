@@ -17,7 +17,6 @@ type TunnelHandle interface {
 	Stop()
 	LocalPort() int
 	Scheme() string
-	Touch()
 	Acquire()
 	Release()
 	ActiveConns() int

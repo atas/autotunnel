@@ -11,12 +11,6 @@ func (t *Tunnel) LocalPort() int {
 	return t.localPort
 }
 
-func (t *Tunnel) Touch() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.lastAccess = time.Now()
-}
-
 // Acquire records a connection using this tunnel. Idle cleanup leaves the tunnel
 // alone until every connection has called Release.
 func (t *Tunnel) Acquire() {

@@ -10,6 +10,7 @@ import (
 	"time"
 )
 
+// GetOrCreateTunnel returns the tunnel for a hostname, acquired: the caller must Release it.
 func (m *Manager) GetOrCreateTunnel(hostname string) (TunnelHandle, error) {
 	// static routes take priority, then try dynamic pattern matching
 	routeConfig, static := m.config.HTTPRoute(hostname)
@@ -40,10 +41,10 @@ func (m *Manager) GetOrCreateTunnel(hostname string) (TunnelHandle, error) {
 	})
 }
 
-// StartTunnel starts tun, which the caller has acquired, unless it is running. If tun failed
-// after the manager handed it out, the manager has a replacement: again gets it, and it is
-// acquired and started instead of tun. The returned tunnel is the one the caller now has to
-// release, also when there is an error.
+// StartTunnel starts tun unless it is running. If tun failed after the manager handed it out,
+// the manager has a replacement: again gets it, acquired like tun, and it is started instead of
+// tun, which is released. The returned tunnel is the one the caller now has to release, also
+// when there is an error.
 func StartTunnel(ctx context.Context, tun TunnelHandle, again func() (TunnelHandle, error)) (TunnelHandle, error) {
 	if tun.IsRunning() {
 		return tun, nil
@@ -57,7 +58,6 @@ func StartTunnel(ctx context.Context, tun TunnelHandle, again func() (TunnelHand
 		return tun, err
 	}
 	tun.Release()
-	next.Acquire()
 	return next, next.Start(ctx)
 }
 

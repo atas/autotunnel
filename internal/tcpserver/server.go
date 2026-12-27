@@ -114,7 +114,6 @@ func (s *Server) handleConnection(localPort int, conn net.Conn) {
 		log.Printf("[tcp:%d] Failed to get tunnel: %v", localPort, err)
 		return
 	}
-	tunnel.Acquire()
 	defer func() { tunnel.Release() }() // the tunnel in use when it returns
 
 	// Ensure tunnel is started
@@ -134,8 +133,6 @@ func (s *Server) handleConnection(localPort int, conn net.Conn) {
 		return
 	}
 	defer backend.Close()
-
-	tunnel.Touch()
 
 	if s.verbose {
 		log.Printf("[tcp:%d] Connection established -> backend port %d", localPort, tunnel.LocalPort())

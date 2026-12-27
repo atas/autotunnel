@@ -24,7 +24,6 @@ type mockTunnel struct {
 	scheme       string
 	startErr     error
 	startCalled  bool
-	touchCalled  bool
 	markedFailed bool
 	failedErr    error
 }
@@ -46,7 +45,6 @@ func (m *mockTunnel) Scheme() string {
 	}
 	return m.scheme
 }
-func (m *mockTunnel) Touch()                      { m.touchCalled = true }
 func (m *mockTunnel) Acquire()                    {}
 func (m *mockTunnel) Release()                    {}
 func (m *mockTunnel) ActiveConns() int            { return 0 }
@@ -79,7 +77,9 @@ func (m *mockManager) GetOrCreateTunnel(hostname string) (tunnelmgr.TunnelHandle
 	if m.err != nil {
 		return nil, m.err
 	}
-	return m.tunnels[min(len(m.calls), len(m.tunnels))-1], nil
+	tun := m.tunnels[min(len(m.calls), len(m.tunnels))-1]
+	tun.Acquire() // as the real manager does
+	return tun, nil
 }
 
 // getCalls returns the hostnames asked for so far.
@@ -132,11 +132,6 @@ func TestServer_ServeHTTP_ValidHost(t *testing.T) {
 	// Verify manager was called with correct hostname (without port)
 	if len(mockMgr.getCalls()) != 1 || mockMgr.getCalls()[0] != "test.localhost" {
 		t.Errorf("Expected GetOrCreateTunnel called with 'test.localhost', got %v", mockMgr.getCalls())
-	}
-
-	// Verify Touch was called
-	if !mockTun.touchCalled {
-		t.Error("Expected Touch() to be called")
 	}
 }
 

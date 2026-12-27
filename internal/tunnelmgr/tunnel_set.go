@@ -18,7 +18,9 @@ type tunnelSet[K comparable] struct {
 	closed bool
 }
 
-// getOrCreate returns the tunnel for key, calling create if there is none or it can't be used any more.
+// getOrCreate returns the tunnel for key, calling create if there is none or it can't be used any
+// more. The tunnel is acquired under the lock, so that closeIdle cannot stop it before the caller
+// uses it. The caller must Release it.
 func (s *tunnelSet[K]) getOrCreate(key K, create func() (TunnelHandle, error)) (TunnelHandle, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -30,7 +32,7 @@ func (s *tunnelSet[K]) getOrCreate(key K, create func() (TunnelHandle, error)) (
 	if tun, ok := s.byKey[key]; ok {
 		// Preserve tunnels that are idle, starting, or running
 		if state := tun.State(); state != tunnel.StateStopped && state != tunnel.StateFailed {
-			tun.Touch()
+			tun.Acquire()
 			return tun, nil
 		}
 		delete(s.byKey, key)
@@ -41,6 +43,7 @@ func (s *tunnelSet[K]) getOrCreate(key K, create func() (TunnelHandle, error)) (
 		return nil, err
 	}
 	s.byKey[key] = tun
+	tun.Acquire()
 	return tun, nil
 }
 

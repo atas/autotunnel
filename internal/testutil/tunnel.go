@@ -19,7 +19,6 @@ func (c *CountingTunnel) IsRunning() bool             { return true }
 func (c *CountingTunnel) Start(context.Context) error { return nil }
 func (c *CountingTunnel) LocalPort() int              { return c.Port }
 func (c *CountingTunnel) Scheme() string              { return "http" }
-func (c *CountingTunnel) Touch()                      {}
 func (c *CountingTunnel) Acquire()                    { c.active.Add(1) }
 func (c *CountingTunnel) Release()                    { c.active.Add(-1) }
 func (c *CountingTunnel) ActiveConns() int            { return int(c.active.Load()) }
