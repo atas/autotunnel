@@ -5,7 +5,20 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
+
+func TestResolveServicePort_SkipsOtherProtocols(t *testing.T) {
+	for _, protocol := range []corev1.Protocol{corev1.ProtocolTCP, ""} { // empty means TCP
+		svc := &corev1.Service{Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
+			{Port: 443, Protocol: corev1.ProtocolUDP, TargetPort: intstr.FromInt32(8444)},
+			{Port: 443, Protocol: protocol, TargetPort: intstr.FromInt32(8443)},
+		}}}
+		if port, name := ResolveServicePort(svc, 443); port != 8443 || name != "" {
+			t.Errorf("protocol %q: ResolveServicePort() = %d, %q, want 8443", protocol, port, name)
+		}
+	}
+}
 
 func TestResolveNamedPort_Found(t *testing.T) {
 	pod := &corev1.Pod{

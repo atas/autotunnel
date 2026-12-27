@@ -20,7 +20,8 @@ func GetService(ctx context.Context, clientset kubernetes.Interface, namespace, 
 // If port name is returned, caller must resolve it against pod spec.
 func ResolveServicePort(svc *corev1.Service, port int) (targetPort int, portName string) {
 	for _, p := range svc.Spec.Ports {
-		if int(p.Port) == port {
+		// A service can have the same port for UDP too, but port-forward carries only TCP (the default)
+		if int(p.Port) == port && (p.Protocol == "" || p.Protocol == corev1.ProtocolTCP) {
 			if p.TargetPort.IntVal != 0 {
 				return int(p.TargetPort.IntVal), ""
 			}
