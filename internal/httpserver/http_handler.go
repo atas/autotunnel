@@ -26,6 +26,8 @@ var backendTransport = &http.Transport{
 	MaxIdleConnsPerHost: 32,
 	// As in http.DefaultTransport: let the backend refuse an upload before it is sent
 	ExpectContinueTimeout: time.Second,
+	// Requests and bodies pass through as they are: don't ask for gzip and unpack it here
+	DisableCompression: true,
 }
 
 // isDynamicHost reports whether host resolves through dynamic routing. Static

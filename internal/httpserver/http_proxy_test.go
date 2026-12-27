@@ -589,6 +589,42 @@ func TestServeHTTP_DoesNotProbeOnceResponseStarted(t *testing.T) {
 	}
 }
 
+// Without DisableCompression, Go's Transport asks for gzip itself and unpacks the response.
+func TestServeHTTP_LeavesCompressionToClientAndBackend(t *testing.T) {
+	const packed = "stands in for gzip data"
+	acceptEncoding := make(chan []string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		acceptEncoding <- r.Header.Values("Accept-Encoding")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = io.WriteString(w, packed)
+	}))
+	defer backend.Close()
+	front := frontServer(newMockManager(runningTunnel(listenerPort(backend.Listener))))
+	defer front.Close()
+
+	// Like curl: sends no Accept-Encoding and does not unpack
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true, DisableKeepAlives: true}}
+	resp, err := client.Get(front.URL + "/file.tgz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+
+	if got := <-acceptEncoding; len(got) != 0 {
+		t.Errorf("backend got Accept-Encoding %q, the client sent none", got)
+	}
+	if err != nil || string(body) != packed {
+		t.Errorf("body = %q, %v, want %q", body, err, packed)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q, want gzip", got)
+	}
+	if resp.ContentLength != int64(len(packed)) {
+		t.Errorf("Content-Length = %d, want %d", resp.ContentLength, len(packed))
+	}
+}
+
 func TestServeHTTP_LogsEscapedPath(t *testing.T) {
 	logs := testutil.CaptureLog(t)
 	cfg := testHTTPConfig()
