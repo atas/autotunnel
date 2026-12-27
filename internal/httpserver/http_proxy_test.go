@@ -703,3 +703,12 @@ func TestIsSafeToRepeat(t *testing.T) {
 		})
 	}
 }
+
+// A shorter timeout ends a request on a dead port-forward before client-go does, while the tunnel
+// still looks healthy, so the retry gets the same tunnel. Zero never ends the handshake.
+func TestBackendTransport_TLSHandshakeTimeoutOutlastsStreamTimeout(t *testing.T) {
+	const streamTimeout = 30 * time.Second // createStreamResponseTimeout in k8s.io/streaming
+	if got := backendTransport.TLSHandshakeTimeout; got <= streamTimeout {
+		t.Errorf("TLSHandshakeTimeout = %v, want more than %v", got, streamTimeout)
+	}
+}

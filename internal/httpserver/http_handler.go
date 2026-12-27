@@ -19,8 +19,9 @@ import (
 // idle. It speaks HTTP/1.1 to the backend, because a custom TLS config turns off
 // Transport's automatic HTTP/2.
 var backendTransport = &http.Transport{
-	TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	IdleConnTimeout: BackendIdleConnTimeout,
+	TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+	TLSHandshakeTimeout: BackendTLSHandshakeTimeout,
+	IdleConnTimeout:     BackendIdleConnTimeout,
 	// Browsers open several connections per host, and each new one to the backend costs
 	// round trips to the cluster. Go keeps only 2 by default.
 	MaxIdleConnsPerHost: 32,
