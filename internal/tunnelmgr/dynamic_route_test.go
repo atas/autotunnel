@@ -209,6 +209,27 @@ func TestParseDynamicHostname(t *testing.T) {
 			wantCtx:     "gke_my-proj_zone_Prod",
 			wantOK:      true,
 		},
+		{
+			name:        "valid - dynamic_host with a capital, browsers send lowercase",
+			hostname:    "nginx-80.svc.default.ns.microk8s.cx.k8s.localhost",
+			dynamicHost: "K8s.localhost",
+			wantService: "nginx",
+			wantPort:    80,
+			wantNS:      "default",
+			wantCtx:     "microk8s",
+			wantOK:      true,
+		},
+		{
+			name:        "valid - capitals in the suffix, context kept as spelled",
+			hostname:    "nginx-80.svc.default.ns.MicroK8s.CX.K8s.LOCALHOST",
+			dynamicHost: "k8s.localhost",
+			wantService: "nginx",
+			wantPort:    80,
+			wantNS:      "default",
+			wantCtx:     "MicroK8s",
+			wantOK:      true,
+		},
+		{name: "invalid - only the suffix", hostname: ".cx.k8s.localhost", dynamicHost: "k8s.localhost"},
 	}
 
 	for _, tt := range tests {

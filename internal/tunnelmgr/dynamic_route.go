@@ -19,14 +19,15 @@ func ParseDynamicHostname(hostname, dynamicHost string) (*config.K8sRouteConfig,
 		return nil, false
 	}
 
-	// Build expected suffix: ".cx.k8s.localhost"
+	// Build expected suffix: ".cx.k8s.localhost", in any case like every hostname
 	suffix := ".cx." + dynamicHost
-	if !strings.HasSuffix(hostname, suffix) {
+	n := len(hostname) - len(suffix)
+	if n <= 0 || !strings.EqualFold(hostname[n:], suffix) {
 		return nil, false
 	}
 
 	// Strip suffix → "argocd-server-443.svc.argocd.ns.my-cluster"
-	core := strings.TrimSuffix(hostname, suffix)
+	core := hostname[:n]
 
 	// Find ".ns." to extract context (everything after .ns.)
 	nsIdx := strings.LastIndex(core, ".ns.")
