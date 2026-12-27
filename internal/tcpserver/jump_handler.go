@@ -121,12 +121,9 @@ func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, local
 		Stderr: &stderrLogger{port: localPort, verbose: h.verbose, budget: maxStderrLog},
 	})
 
-	if err != nil {
-		// context cancellation is normal shutdown, not an error
-		if execCtx.Err() == nil {
-			log.Printf("[jump:%d] Stream failed: %v", localPort, err)
-			return fmt.Errorf("exec stream failed: %w", err)
-		}
+	// context cancellation is normal shutdown, not an error
+	if err != nil && execCtx.Err() == nil {
+		return fmt.Errorf("exec stream failed: %w", err)
 	}
 
 	log.Printf("[jump:%d] Connection closed", localPort)
