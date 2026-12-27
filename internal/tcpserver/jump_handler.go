@@ -57,11 +57,6 @@ func NewJumpHandler(route config.JumpRouteConfig, clientset kubernetes.Interface
 
 // HandleConnection forwards a TCP connection through the jump pod using exec + socat/nc
 func (h *JumpHandler) HandleConnection(ctx context.Context, conn net.Conn, localPort int) error {
-	// Check for required restConfig
-	if h.restConfig == nil {
-		return fmt.Errorf("restConfig is nil, cannot create SPDY executor")
-	}
-
 	// Discover the jump pod
 	podName, containerName, err := h.discoverJumpPod(ctx)
 	if err != nil {

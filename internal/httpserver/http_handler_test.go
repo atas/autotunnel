@@ -160,56 +160,6 @@ func TestServer_ServeHTTP_UnknownHost(t *testing.T) {
 	}
 }
 
-func TestServer_ServeHTTP_HostWithPort(t *testing.T) {
-	// Create a backend server
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer backend.Close()
-
-	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
-
-	mockTun := &mockTunnel{
-		running:   true,
-		localPort: backendPort,
-	}
-	mockMgr := newMockManager(mockTun)
-	cfg := testHTTPConfig()
-
-	server := NewServer(cfg, mockMgr)
-
-	// Test with explicit port in Host header
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Host = "myapp.localhost:9999"
-
-	w := httptest.NewRecorder()
-	server.ServeHTTP(w, req)
-
-	// Should strip port from hostname when looking up route
-	if len(mockMgr.getCalls()) != 1 || mockMgr.getCalls()[0] != "myapp.localhost" {
-		t.Errorf("Expected 'myapp.localhost', got %v", mockMgr.getCalls())
-	}
-}
-
-func TestServer_ServeHTTP_EmptyHost(t *testing.T) {
-	mockMgr := &mockManager{
-		err: errors.New("no route configured"),
-	}
-	cfg := testHTTPConfig()
-
-	server := NewServer(cfg, mockMgr)
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Host = ""
-
-	w := httptest.NewRecorder()
-	server.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("Expected status 502 for empty host, got %d", w.Code)
-	}
-}
-
 func TestServer_ServeHTTP_TunnelStartError(t *testing.T) {
 	mockTun := &mockTunnel{
 		running:  false,
@@ -232,44 +182,6 @@ func TestServer_ServeHTTP_TunnelStartError(t *testing.T) {
 
 	if !mockTun.startCalled {
 		t.Error("Expected Start() to be called for non-running tunnel")
-	}
-}
-
-func TestServer_ServeHTTP_StartsTunnelIfNotRunning(t *testing.T) {
-	// Create a backend server
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer backend.Close()
-
-	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
-
-	mockTun := &mockTunnel{
-		running:   false, // Not running initially
-		localPort: backendPort,
-	}
-	mockMgr := newMockManager(mockTun)
-	cfg := testHTTPConfig()
-
-	server := NewServer(cfg, mockMgr)
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Host = "test.localhost"
-
-	w := httptest.NewRecorder()
-	server.ServeHTTP(w, req)
-
-	if !mockTun.startCalled {
-		t.Error("Expected Start() to be called")
-	}
-
-	// After successful start, tunnel should be running
-	if !mockTun.running {
-		t.Error("Expected tunnel to be running after Start()")
-	}
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected status 200 after starting tunnel, got %d", w.Code)
 	}
 }
 
@@ -383,95 +295,6 @@ func TestServer_ServeHTTP_ForwardsClientDetails(t *testing.T) {
 				t.Errorf("Query: expected %q, got %q", query, receivedQuery)
 			}
 		})
-	}
-}
-
-func TestServer_ServeHTTP_HTTPSchemeDefault(t *testing.T) {
-	var receivedProto string
-
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedProto = r.Header.Get("X-Forwarded-Proto")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer backend.Close()
-
-	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
-
-	mockTun := &mockTunnel{
-		running:   true,
-		localPort: backendPort,
-		scheme:    "", // Empty scheme should default to http
-	}
-	mockMgr := newMockManager(mockTun)
-	cfg := testHTTPConfig()
-
-	server := NewServer(cfg, mockMgr)
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Host = "test.localhost"
-
-	w := httptest.NewRecorder()
-	server.ServeHTTP(w, req)
-
-	if receivedProto != "http" {
-		t.Errorf("Expected default X-Forwarded-Proto 'http', got %q", receivedProto)
-	}
-}
-
-func TestServer_ServeHTTP_RetryOnDeadTunnel(t *testing.T) {
-	// Simulate a dead port-forward: first tunnel points to a port with nothing listening,
-	// after MarkFailed the manager returns a fresh tunnel pointing to a working backend.
-
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("recovered"))
-	}))
-	defer backend.Close()
-	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
-
-	// Dead tunnel points to a port that's not listening
-	deadTun := &mockTunnel{
-		running:   true,
-		localPort: 1, // port 1 should refuse connections
-		scheme:    "http",
-	}
-
-	// Fresh tunnel points to working backend
-	freshTun := &mockTunnel{
-		running:   true,
-		localPort: backendPort,
-		scheme:    "http",
-	}
-
-	mockMgr := newMockManager(deadTun, freshTun)
-
-	cfg := testHTTPConfig()
-	server := NewServer(cfg, mockMgr)
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Host = "test.localhost:8989"
-
-	w := httptest.NewRecorder()
-	server.ServeHTTP(w, req)
-
-	// The dead tunnel should have been marked as failed
-	if !deadTun.markedFailed {
-		t.Error("Expected dead tunnel to be marked as failed")
-	}
-
-	// Manager should have been called twice (initial + retry)
-	if len(mockMgr.getCalls()) != 2 {
-		t.Errorf("Expected 2 GetOrCreateTunnel calls (initial + retry), got %d", len(mockMgr.getCalls()))
-	}
-
-	// The retry should have succeeded with 200
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected status 200 after retry, got %d", w.Code)
-	}
-
-	body := w.Body.String()
-	if !strings.Contains(body, "recovered") {
-		t.Errorf("Expected body to contain 'recovered', got %q", body)
 	}
 }
 

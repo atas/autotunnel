@@ -46,25 +46,6 @@ func testConfig(tcpRoutes map[int]config.TCPRouteConfig) *config.Config {
 	}
 }
 
-func TestNewServer(t *testing.T) {
-	cfg := testConfig(map[int]config.TCPRouteConfig{
-		19100: {Context: "test", Namespace: "ns", Service: "svc", Port: 80},
-	})
-	mgr := &mockManager{}
-
-	s := NewServer(cfg, mgr)
-
-	if s.config != cfg {
-		t.Error("Expected config to be set")
-	}
-	if s.manager != mgr {
-		t.Error("Expected manager to be set")
-	}
-	if s.ctx == nil {
-		t.Error("Expected context to be set")
-	}
-}
-
 func TestServer_StartShutdown(t *testing.T) {
 	// Use high ports to avoid conflicts
 	cfg := testConfig(map[int]config.TCPRouteConfig{

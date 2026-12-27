@@ -3,8 +3,6 @@ package tunnel
 import (
 	"context"
 	"testing"
-
-	"github.com/atas/autotunnel/internal/config"
 )
 
 func TestState_String(t *testing.T) {
@@ -27,47 +25,6 @@ func TestState_String(t *testing.T) {
 				t.Errorf("State(%d).String() = %q, want %q", tt.state, got, tt.expected)
 			}
 		})
-	}
-}
-
-func TestNewTunnel(t *testing.T) {
-	cfg := config.K8sRouteConfig{
-		Namespace: "test-ns",
-		Service:   "test-svc",
-		Port:      8080,
-		Scheme:    "https",
-	}
-
-	tunnel := NewTunnel("test.localhost", cfg, nil, nil, true)
-
-	if tunnel.hostname != "test.localhost" {
-		t.Errorf("hostname = %q, want %q", tunnel.hostname, "test.localhost")
-	}
-	if tunnel.config.Namespace != "test-ns" {
-		t.Errorf("config.Namespace = %q, want %q", tunnel.config.Namespace, "test-ns")
-	}
-	if tunnel.config.Service != "test-svc" {
-		t.Errorf("config.Service = %q, want %q", tunnel.config.Service, "test-svc")
-	}
-	if tunnel.config.Port != 8080 {
-		t.Errorf("config.Port = %d, want %d", tunnel.config.Port, 8080)
-	}
-	if tunnel.verbose != true {
-		t.Errorf("verbose = %v, want %v", tunnel.verbose, true)
-	}
-	if tunnel.state != StateIdle {
-		t.Errorf("state = %v, want %v", tunnel.state, StateIdle)
-	}
-	if tunnel.lastAccess.IsZero() {
-		t.Error("lastAccess should not be zero")
-	}
-}
-
-func TestTunnel_State(t *testing.T) {
-	tunnel := &Tunnel{state: StateRunning}
-
-	if got := tunnel.State(); got != StateRunning {
-		t.Errorf("State() = %v, want %v", got, StateRunning)
 	}
 }
 

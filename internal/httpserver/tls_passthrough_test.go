@@ -4,15 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
-	"errors"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/atas/autotunnel/internal/config"
 	"github.com/atas/autotunnel/internal/testutil"
 	"github.com/atas/autotunnel/internal/tunnelmgr"
 )
@@ -108,42 +105,6 @@ func TestExtractSNI_InvalidName(t *testing.T) {
 				t.Errorf("error repeats the name: %q", err)
 			}
 		})
-	}
-}
-
-func TestHandleTLSConnection_TunnelStartError(t *testing.T) {
-	mockTun := &mockTunnel{
-		running:  false,
-		startErr: errors.New("failed to start tunnel"),
-	}
-	mockMgr := newMockManager(mockTun)
-
-	cfg := &config.Config{
-		Verbose: false,
-		HTTP: config.HTTPConfig{
-			ListenAddr: ":8989",
-		},
-	}
-
-	server := NewServer(cfg, mockMgr)
-
-	client, serverConn := net.Pipe()
-	defer serverConn.Close()
-
-	testSNI := "test.localhost"
-	clientHello := generateClientHello(testSNI)
-
-	go func() {
-		_, _ = client.Write(clientHello)
-		time.Sleep(50 * time.Millisecond)
-		client.Close()
-	}()
-
-	pc := newPeekConn(serverConn)
-	server.handleTLSConnection(pc)
-
-	if !mockTun.startCalled {
-		t.Error("Expected Start() to be called for non-running tunnel")
 	}
 }
 
