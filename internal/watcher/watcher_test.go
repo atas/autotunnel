@@ -1,19 +1,16 @@
 package watcher
 
 import (
-	"bytes"
 	"fmt"
-	"log"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/atas/autotunnel/internal/config"
+	"github.com/atas/autotunnel/internal/testutil"
 )
 
 // TestConfigWatcher_DetectsFileChanges verifies the watcher detects config file changes
@@ -471,32 +468,6 @@ func expectNoReload(t *testing.T, w *ConfigWatcher) {
 	}
 }
 
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// captureLog collects log output until the test ends.
-func captureLog(t *testing.T) *syncBuffer {
-	t.Helper()
-	buf := &syncBuffer{}
-	log.SetOutput(buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	return buf
-}
-
 func TestConfigWatcher_ConsecutiveAtomicSaves(t *testing.T) {
 	t.Parallel()
 	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
@@ -560,7 +531,7 @@ func TestConfigWatcher_IgnoresOtherFilesInDirectory(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "cfg.yaml")
 	writeFile(t, configPath, routeConfig("initial.localhost"))
-	logs := captureLog(t)
+	logs := testutil.CaptureLog(t)
 	w := startWatcher(t, configPath, false)
 
 	other := filepath.Join(dir, "other.yaml")
@@ -736,16 +707,6 @@ func TestConfigWatcher_SymlinkTargetWriteAfterReplace(t *testing.T) {
 	expectReload(t, w, "written.localhost")
 }
 
-func holdPort(t *testing.T) (int, net.Listener) {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Failed to listen: %v", err)
-	}
-	t.Cleanup(func() { _ = l.Close() })
-	return l.Addr().(*net.TCPAddr).Port, l
-}
-
 func withTCPRoute(content string, port int) string {
 	return content + fmt.Sprintf(`tcp:
   idle_timeout: 60m
@@ -792,13 +753,13 @@ func TestConfigWatcher_BusyPortKeepsCurrent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logs := captureLog(t)
+			logs := testutil.CaptureLog(t)
 			configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 			writeFile(t, configPath, routeConfig("initial.localhost"))
 			w := startWatcher(t, configPath, false)
 			current := w.GetConfig()
 
-			port, holder := holdPort(t)
+			port, holder := testutil.HoldPort(t)
 			edited := tt.edit(port)
 			writeFile(t, configPath, edited)
 			expectNoReload(t, w)
@@ -836,8 +797,8 @@ func TestConfigWatcher_UnusableListenAddressKeepsCurrent(t *testing.T) {
 // Ports the running config holds are busy because of ourselves, so they must not block a reload.
 func TestConfigWatcher_PortsWeHoldDoNotBlockReload(t *testing.T) {
 	t.Parallel()
-	tcpPort, _ := holdPort(t)
-	httpPort, _ := holdPort(t)
+	tcpPort, _ := testutil.HoldPort(t)
+	httpPort, _ := testutil.HoldPort(t)
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", httpPort)
 
 	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
@@ -1053,7 +1014,7 @@ func TestConfigWatcher_UnwatchableDirectoryKeepsTheRest(t *testing.T) {
 	if err := os.Symlink(filepath.Join(locked, "cfg.yaml"), configPath); err != nil {
 		t.Fatal(err)
 	}
-	logs := captureLog(t)
+	logs := testutil.CaptureLog(t)
 	w := startWatcher(t, configPath, false)
 
 	// Events in the watched directory set up the watches again, which fails again
@@ -1095,7 +1056,7 @@ func TestConfigWatcher_SeveralUnwatchableDirectoriesLoggedOnce(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
 	}
-	logs := captureLog(t)
+	logs := testutil.CaptureLog(t)
 	_ = startWatcher(t, configPath, false)
 
 	for i := range 8 {
@@ -1111,7 +1072,7 @@ func TestConfigWatcher_SeveralUnwatchableDirectoriesLoggedOnce(t *testing.T) {
 // The edit that turns auto-reload off is the last one applied, as the config says that changes need
 // a restart while it is off.
 func TestConfigWatcher_AutoReloadTurnedOff(t *testing.T) {
-	logs := captureLog(t)
+	logs := testutil.CaptureLog(t)
 	configPath := filepath.Join(t.TempDir(), "cfg.yaml")
 	writeFile(t, configPath, routeConfig("initial.localhost"))
 	w := startWatcher(t, configPath, false)
