@@ -21,6 +21,8 @@ const maxLinks = 40
 
 // notifier reports that something changed in the watched directories or file. It does not say what:
 // the watcher compares a snapshot of the config instead, so every backend behaves the same.
+//
+// set and close must not run at the same time.
 type notifier interface {
 	// set replaces what is watched. A path that does not exist yet is skipped without an error.
 	set(dirs []string, file string) error
@@ -38,7 +40,6 @@ type ConfigWatcher struct {
 
 	mu            sync.Mutex
 	currentConfig *config.Config
-	lastSnapshot  string // what the config looked like when it was last loaded
 
 	// ReloadChan signals that config has changed and app should restart
 	// Buffered with capacity 1 to avoid blocking
@@ -47,6 +48,8 @@ type ConfigWatcher struct {
 	stopChan chan struct{}
 	doneChan chan struct{}
 
+	// Only used by NewConfigWatcher and then watchLoop, so they need no lock
+	lastSnapshot string // what the config looked like when it was last loaded
 	lastWatchErr string // logged once, not again on every event
 }
 
@@ -128,40 +131,26 @@ func (cw *ConfigWatcher) Stop() {
 func (cw *ConfigWatcher) watchLoop() {
 	defer close(cw.doneChan)
 
-	var debounceTimer *time.Timer
-	var debounceMu sync.Mutex
+	var debounce <-chan time.Time // fires once the config has stopped changing
 
 	// The snapshot at the last event that changed it. Events for other files in the directory leave
 	// it as it is, so they cannot keep pushing the reload back.
-	cw.mu.Lock()
 	seen := cw.lastSnapshot
-	cw.mu.Unlock()
-
-	scheduleReload := func() {
-		debounceMu.Lock()
-		defer debounceMu.Unlock()
-		if debounceTimer != nil {
-			debounceTimer.Stop()
-		}
-		debounceTimer = time.AfterFunc(cw.debounce, cw.reloadIfChanged)
-	}
 
 	for {
 		select {
 		case <-cw.stopChan:
-			debounceMu.Lock()
-			if debounceTimer != nil {
-				debounceTimer.Stop()
-			}
-			debounceMu.Unlock()
 			return
 
 		case <-cw.notifier.events():
 			// Follow a replaced file or a moved symlink at once, so the next edit is seen too
 			if snapshot := cw.watchChain().snapshot(); snapshot != seen {
 				seen = snapshot
-				scheduleReload()
+				debounce = time.After(cw.debounce)
 			}
+
+		case <-debounce:
+			cw.reloadIfChanged()
 
 		case err := <-cw.notifier.errors():
 			log.Printf("Config watcher error: %v", err)
@@ -173,11 +162,8 @@ func (cw *ConfigWatcher) watchLoop() {
 // Events also come for other files in the watched directories, and for chmod.
 func (cw *ConfigWatcher) reloadIfChanged() {
 	snapshot := resolveChain(cw.watchPath).snapshot()
-	cw.mu.Lock()
-	changed := snapshot != cw.lastSnapshot
-	cw.lastSnapshot = snapshot
-	cw.mu.Unlock()
-	if changed {
+	if snapshot != cw.lastSnapshot {
+		cw.lastSnapshot = snapshot
 		cw.reloadConfig()
 	}
 }

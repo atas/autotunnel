@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"sync"
 
 	"github.com/fsnotify/fsnotify"
 )
@@ -16,7 +15,6 @@ import (
 // so the file needs no watch of its own.
 type fsnotifyNotifier struct {
 	w       *fsnotify.Watcher
-	mu      sync.Mutex
 	watched map[string]os.FileInfo // the directory each watch was added on
 	ev      chan struct{}
 	errs    chan error
@@ -45,8 +43,6 @@ func (n *fsnotifyNotifier) set(dirs []string, _ string) error {
 		want[dir] = true
 	}
 
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	live := n.w.WatchList()
 	for dir, fi := range n.watched {
 		// inotify watches the directory, not its path, so one deleted and created again at
