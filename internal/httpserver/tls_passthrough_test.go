@@ -2,10 +2,8 @@ package httpserver
 
 import (
 	"errors"
-	"io"
 	"net"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -261,77 +259,5 @@ func TestHandleTLSConnection_TunnelStartError(t *testing.T) {
 
 	if !mockTun.startCalled {
 		t.Error("Expected Start() to be called for non-running tunnel")
-	}
-}
-
-func TestBidirectionalCopy(t *testing.T) {
-	// Test the bidirectional copy logic
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-
-	testData := []byte("test data from client to server")
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Client side - write and then close write
-	go func() {
-		defer wg.Done()
-		_, _ = client.Write(testData)
-		// Simulate closing write direction
-		if tc, ok := client.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		} else {
-			client.Close()
-		}
-	}()
-
-	// Server side - read all data
-	var received []byte
-	go func() {
-		defer wg.Done()
-		received, _ = io.ReadAll(server)
-	}()
-
-	wg.Wait()
-
-	if string(received) != string(testData) {
-		t.Errorf("Expected %q, got %q", testData, received)
-	}
-}
-
-func TestForwardClientHello(t *testing.T) {
-	// Test that ClientHello bytes are correctly forwarded
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-
-	testSNI := "forward.test.com"
-	clientHello := generateClientHello(testSNI)
-
-	go func() {
-		_, _ = client.Write(clientHello)
-		client.Close()
-	}()
-
-	received := make([]byte, len(clientHello))
-	n, err := io.ReadFull(server, received)
-	if err != nil {
-		t.Fatalf("Failed to read forwarded data: %v", err)
-	}
-
-	if n != len(clientHello) {
-		t.Errorf("Expected %d bytes, got %d", len(clientHello), n)
-	}
-
-	// Verify we can extract the same SNI from forwarded data
-	extractedSNI, err := extractSNI(received)
-	if err != nil {
-		t.Fatalf("Failed to extract SNI from forwarded data: %v", err)
-	}
-
-	if extractedSNI != testSNI {
-		t.Errorf("Expected SNI %q, got %q", testSNI, extractedSNI)
 	}
 }

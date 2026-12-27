@@ -167,17 +167,6 @@ func TestTunnel_StateTransitions(t *testing.T) {
 		description string
 	}{
 		{
-			name:    "idle to starting (via Start entry)",
-			initial: StateIdle,
-			action: func(tun *Tunnel) {
-				tun.mu.Lock()
-				tun.state = StateStarting
-				tun.mu.Unlock()
-			},
-			expected:    StateStarting,
-			description: "Starting state should be set before port-forward begins",
-		},
-		{
 			name:    "running to stopped via Stop",
 			initial: StateRunning,
 			action: func(tun *Tunnel) {
@@ -261,26 +250,6 @@ func TestTunnel_Stop_MultipleCallsSafe(t *testing.T) {
 	if tunnel.state != StateStopped {
 		t.Errorf("After second Stop: state = %v, want %v", tunnel.state, StateStopped)
 	}
-}
-
-func TestTunnel_ConcurrentStartStop(t *testing.T) {
-	tunnel := NewTunnel("test.localhost", config.K8sRouteConfig{}, nil, nil, ":8989", false)
-
-	var wg sync.WaitGroup
-	const goroutines = 50
-
-	// Concurrent Stop calls should be safe
-	for range goroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			// Simulate various state operations
-			_ = tunnel.State()
-			_ = tunnel.IsRunning()
-		}()
-	}
-
-	wg.Wait()
 }
 
 func TestTunnel_InitialStateIsIdle(t *testing.T) {

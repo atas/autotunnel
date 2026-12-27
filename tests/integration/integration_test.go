@@ -183,6 +183,21 @@ type (
 	tcpRouteConfig = config.TCPRouteConfig
 )
 
+// svc returns an HTTP route to a service in the test namespace.
+func svc(name string, port int) serviceConfig {
+	return serviceConfig{Context: getTestContext(), Namespace: testNamespace, Service: name, Port: port}
+}
+
+// tcpSvc returns a TCP route to a service in the test namespace.
+func tcpSvc(name string, port int) tcpRouteConfig {
+	return tcpRouteConfig{Context: getTestContext(), Namespace: testNamespace, Service: name, Port: port}
+}
+
+// jumpRoute returns a route through a jump pod in the test namespace to tcpTarget.
+func jumpRoute(via config.ViaConfig) config.JumpRouteConfig {
+	return config.JumpRouteConfig{Context: getTestContext(), Namespace: testNamespace, Via: via, Target: tcpTarget}
+}
+
 // testConfig returns a config with the given routes. Without HTTP routes it gets a dummy one.
 func testConfig(httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRouteConfig, jumpRoutes map[int]config.JumpRouteConfig) *config.Config {
 	kubeconfig := os.Getenv("KUBECONFIG")
@@ -191,7 +206,7 @@ func testConfig(httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRout
 	}
 	if len(httpServices) == 0 {
 		httpServices = map[string]serviceConfig{
-			"dummy.test": {Context: getTestContext(), Namespace: testNamespace, Service: "nginx", Port: 80},
+			"dummy.test": svc("nginx", 80),
 		}
 	}
 
@@ -224,20 +239,22 @@ func saveConfig(t *testing.T, path string, cfg *config.Config) {
 // writeTestConfig creates a temporary config file with HTTP routes
 func writeTestConfig(t *testing.T, services map[string]serviceConfig) string {
 	t.Helper()
-	return writeTestConfigWithJump(t, services, nil, nil)
+	path := filepath.Join(t.TempDir(), "autotunnel.yaml")
+	saveConfig(t, path, testConfig(services, nil, nil))
+	return path
 }
 
-// writeTestConfigWithTCP creates a temporary config file with both HTTP and TCP routes
-func writeTestConfigWithTCP(t *testing.T, httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRouteConfig) string {
+// writeTestConfigWithTCP creates a temporary config file with TCP routes
+func writeTestConfigWithTCP(t *testing.T, tcpRoutes map[int]tcpRouteConfig) string {
 	t.Helper()
-	return writeTestConfigWithJump(t, httpServices, tcpRoutes, nil)
+	return writeTestConfigWithJump(t, tcpRoutes, nil)
 }
 
-// writeTestConfigWithJump creates a temporary config file with HTTP, TCP, and jump routes
-func writeTestConfigWithJump(t *testing.T, httpServices map[string]serviceConfig, tcpRoutes map[int]tcpRouteConfig, jumpRoutes map[int]config.JumpRouteConfig) string {
+// writeTestConfigWithJump creates a temporary config file with TCP and jump routes
+func writeTestConfigWithJump(t *testing.T, tcpRoutes map[int]tcpRouteConfig, jumpRoutes map[int]config.JumpRouteConfig) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "autotunnel.yaml")
-	saveConfig(t, path, testConfig(httpServices, tcpRoutes, jumpRoutes))
+	saveConfig(t, path, testConfig(nil, tcpRoutes, jumpRoutes))
 	return path
 }
 
@@ -247,18 +264,8 @@ func TestBasicProxyConnection(t *testing.T) {
 
 	// Create test config pointing to our test services
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
-		"echo.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "echo",
-			Port:      8080,
-		},
+		"nginx.test": svc("nginx", 80),
+		"echo.test":  svc("echo", 8080),
 	})
 
 	// Start autotunnel
@@ -304,12 +311,7 @@ func TestUnknownHostReturns502(t *testing.T) {
 	t.Log("Requesting unknown host; expecting 502 Bad Gateway")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
+		"nginx.test": svc("nginx", 80),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -326,12 +328,7 @@ func TestMultipleRequestsReusesTunnel(t *testing.T) {
 	t.Log("Sending 5 sequential requests to nginx.test; verifying tunnel reuse with all 200 OK")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
+		"nginx.test": svc("nginx", 80),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -350,12 +347,7 @@ func TestGracefulShutdown(t *testing.T) {
 	t.Log("Testing graceful shutdown after SIGINT with active nginx tunnel")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
+		"nginx.test": svc("nginx", 80),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -382,7 +374,7 @@ func TestDirectPodTargeting(t *testing.T) {
 	configPath := writeTestConfig(t, map[string]serviceConfig{
 		"standalone.test": {
 			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
+			Namespace: testNamespace,
 			Pod:       "standalone-pod",
 			Port:      8080,
 		},
@@ -406,13 +398,7 @@ func TestXForwardedHeaders(t *testing.T) {
 	t.Log("Verifying X-Forwarded-Proto/Host/For headers via echo-headers service")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"headers.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "echo-headers",
-			Port:      80,
-			// Scheme defaults to "http" - use HTTP backend with HTTP scheme
-		},
+		"headers.test": svc("echo-headers", 80), // Scheme defaults to "http" - use HTTP backend with HTTP scheme
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -464,12 +450,7 @@ func TestConcurrentRequestsSameHost(t *testing.T) {
 	t.Log("Sending 50 concurrent requests to nginx.test; expecting all 200 OK")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
+		"nginx.test": svc("nginx", 80),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -478,7 +459,6 @@ func TestConcurrentRequestsSameHost(t *testing.T) {
 	client := &http.Client{Timeout: testTimeout}
 	numRequests := 50
 	var wg sync.WaitGroup
-	errors := make(chan error, numRequests)
 
 	for i := 0; i < numRequests; i++ {
 		wg.Add(1)
@@ -487,39 +467,26 @@ func TestConcurrentRequestsSameHost(t *testing.T) {
 
 			req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
 			if err != nil {
-				errors <- fmt.Errorf("request %d: failed to create: %v", reqNum, err)
+				t.Errorf("request %d: failed to create: %v", reqNum, err)
 				return
 			}
 			req.Host = "nginx.test"
 
 			resp, err := client.Do(req)
 			if err != nil {
-				errors <- fmt.Errorf("request %d: failed: %v", reqNum, err)
+				t.Errorf("request %d: failed: %v", reqNum, err)
 				return
 			}
 			defer resp.Body.Close()
 
 			if resp.StatusCode != http.StatusOK {
-				errors <- fmt.Errorf("request %d: status = %d, want %d", reqNum, resp.StatusCode, http.StatusOK)
+				t.Errorf("request %d: status = %d, want %d", reqNum, resp.StatusCode, http.StatusOK)
 				return
 			}
 		}(i)
 	}
 
 	wg.Wait()
-	close(errors)
-
-	var allErrors []error
-	for err := range errors {
-		allErrors = append(allErrors, err)
-	}
-
-	if len(allErrors) > 0 {
-		for _, err := range allErrors {
-			t.Error(err)
-		}
-		t.Fatalf("%d out of %d concurrent requests failed", len(allErrors), numRequests)
-	}
 }
 
 // TestHostHeaderWithPort tests that Host headers with port numbers are handled correctly
@@ -527,12 +494,7 @@ func TestHostHeaderWithPort(t *testing.T) {
 	t.Log("Testing Host header with port (nginx.test:18989); expecting correct routing")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
+		"nginx.test": svc("nginx", 80),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -560,7 +522,7 @@ func TestTLSPassthrough(t *testing.T) {
 	configPath := writeTestConfig(t, map[string]serviceConfig{
 		"nginx-tls.test": {
 			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
+			Namespace: testNamespace,
 			Service:   "nginx-tls",
 			Port:      443,
 			Scheme:    "https",
@@ -628,7 +590,7 @@ func TestTLSPassthroughCertFromBackend(t *testing.T) {
 	configPath := writeTestConfig(t, map[string]serviceConfig{
 		"nginx-tls.test": {
 			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
+			Namespace: testNamespace,
 			Service:   "nginx-tls",
 			Port:      443,
 			Scheme:    "https",
@@ -667,12 +629,7 @@ func TestNamedPortResolution(t *testing.T) {
 	t.Log("Testing named port resolution via echo-named-ports service")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"named-port.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "echo-named-ports",
-			Port:      80, // Service port (will be resolved to named targetPort "http")
-		},
+		"named-port.test": svc("echo-named-ports", 80), // Service port (will be resolved to named targetPort "http")
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -697,24 +654,9 @@ func TestMultiPortServiceRouting(t *testing.T) {
 	t.Log("Routing to multi-port service on ports 8080/8081/8082; verifying port-specific responses")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"api.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "multi-port",
-			Port:      8080,
-		},
-		"admin.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "multi-port",
-			Port:      8081,
-		},
-		"metrics.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "multi-port",
-			Port:      8082,
-		},
+		"api.test":     svc("multi-port", 8080),
+		"admin.test":   svc("multi-port", 8081),
+		"metrics.test": svc("multi-port", 8082),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -748,24 +690,9 @@ func TestConcurrentRequestsDifferentHosts(t *testing.T) {
 	t.Log("Sending 10 concurrent requests each to nginx.test, echo.test, api.test")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
-		"echo.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "echo",
-			Port:      8080,
-		},
-		"api.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "multi-port",
-			Port:      8080,
-		},
+		"nginx.test": svc("nginx", 80),
+		"echo.test":  svc("echo", 8080),
+		"api.test":   svc("multi-port", 8080),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -776,7 +703,6 @@ func TestConcurrentRequestsDifferentHosts(t *testing.T) {
 	requestsPerHost := 10
 
 	var wg sync.WaitGroup
-	errors := make(chan error, len(hosts)*requestsPerHost)
 
 	for _, host := range hosts {
 		for i := 0; i < requestsPerHost; i++ {
@@ -786,20 +712,20 @@ func TestConcurrentRequestsDifferentHosts(t *testing.T) {
 
 				req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", proxyAddr), nil)
 				if err != nil {
-					errors <- fmt.Errorf("%s request %d: failed to create: %v", h, reqNum, err)
+					t.Errorf("%s request %d: failed to create: %v", h, reqNum, err)
 					return
 				}
 				req.Host = h
 
 				resp, err := client.Do(req)
 				if err != nil {
-					errors <- fmt.Errorf("%s request %d: failed: %v", h, reqNum, err)
+					t.Errorf("%s request %d: failed: %v", h, reqNum, err)
 					return
 				}
 				defer resp.Body.Close()
 
 				if resp.StatusCode != http.StatusOK {
-					errors <- fmt.Errorf("%s request %d: status = %d", h, reqNum, resp.StatusCode)
+					t.Errorf("%s request %d: status = %d", h, reqNum, resp.StatusCode)
 					return
 				}
 			}(host, i)
@@ -807,19 +733,6 @@ func TestConcurrentRequestsDifferentHosts(t *testing.T) {
 	}
 
 	wg.Wait()
-	close(errors)
-
-	var allErrors []error
-	for err := range errors {
-		allErrors = append(allErrors, err)
-	}
-
-	if len(allErrors) > 0 {
-		for _, err := range allErrors {
-			t.Error(err)
-		}
-		t.Fatalf("%d concurrent requests failed", len(allErrors))
-	}
 }
 
 // TestServiceNotFound tests error handling when service doesn't exist
@@ -827,12 +740,7 @@ func TestServiceNotFound(t *testing.T) {
 	t.Log("Requesting nonexistent-service; expecting 502 Bad Gateway")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nonexistent.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nonexistent-service",
-			Port:      80,
-		},
+		"nonexistent.test": svc("nonexistent-service", 80),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -855,12 +763,7 @@ func TestWebSocketConnection(t *testing.T) {
 	t.Log("Testing WebSocket upgrade through proxy to websocket-echo service")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"ws.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "websocket-echo",
-			Port:      8080,
-		},
+		"ws.test": svc("websocket-echo", 8080),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -923,12 +826,7 @@ func TestHostHeaderCaseSensitivity(t *testing.T) {
 	t.Log("Testing case variations of nginx.test (NGINX.TEST, Nginx.Test)")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
+		"nginx.test": svc("nginx", 80),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -952,12 +850,7 @@ func TestEmptyHostHeader(t *testing.T) {
 	t.Log("Sending request without Host header; expecting error response")
 
 	configPath := writeTestConfig(t, map[string]serviceConfig{
-		"nginx.test": {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Service:   "nginx",
-			Port:      80,
-		},
+		"nginx.test": svc("nginx", 80),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1002,24 +895,9 @@ func TestEmptyHostHeader(t *testing.T) {
 func TestTCPBasicConnection(t *testing.T) {
 	t.Log("Testing TCP echo through tunnel on port 19000 to tcp-echo service")
 
-	configPath := writeTestConfigWithTCP(t,
-		map[string]serviceConfig{
-			"nginx.test": {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "nginx",
-				Port:      80,
-			},
-		},
-		map[int]tcpRouteConfig{
-			19000: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "tcp-echo",
-				Port:      9999,
-			},
-		},
-	)
+	configPath := writeTestConfigWithTCP(t, map[int]tcpRouteConfig{
+		19000: tcpSvc("tcp-echo", 9999),
+	})
 
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
@@ -1033,24 +911,9 @@ func TestTCPBasicConnection(t *testing.T) {
 func TestTCPMultipleConnectionsReuseTunnel(t *testing.T) {
 	t.Log("Sending 5 sequential TCP connections; verifying tunnel reuse")
 
-	configPath := writeTestConfigWithTCP(t,
-		map[string]serviceConfig{
-			"nginx.test": {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "nginx",
-				Port:      80,
-			},
-		},
-		map[int]tcpRouteConfig{
-			19001: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "tcp-echo",
-				Port:      9999,
-			},
-		},
-	)
+	configPath := writeTestConfigWithTCP(t, map[int]tcpRouteConfig{
+		19001: tcpSvc("tcp-echo", 9999),
+	})
 
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
@@ -1066,80 +929,41 @@ func TestTCPMultipleConnectionsReuseTunnel(t *testing.T) {
 func TestTCPConcurrentConnections(t *testing.T) {
 	t.Log("Sending 20 concurrent TCP connections to tcp-echo service")
 
-	configPath := writeTestConfigWithTCP(t,
-		map[string]serviceConfig{
-			"nginx.test": {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "nginx",
-				Port:      80,
-			},
-		},
-		map[int]tcpRouteConfig{
-			19002: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "tcp-echo",
-				Port:      9999,
-			},
-		},
-	)
+	configPath := writeTestConfigWithTCP(t, map[int]tcpRouteConfig{
+		19002: tcpSvc("tcp-echo", 9999),
+	})
 
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
 
 	numConnections := 20
 	var wg sync.WaitGroup
-	errors := make(chan error, numConnections)
 
 	for i := 0; i < numConnections; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			if err := echoRoundTrip(19002, fmt.Sprintf("Concurrent connection %d", i)); err != nil {
-				errors <- fmt.Errorf("connection %d: %w", i, err)
+				t.Errorf("connection %d: %v", i, err)
 			}
 		}()
 	}
 
 	wg.Wait()
-	close(errors)
-
-	var allErrors []error
-	for err := range errors {
-		allErrors = append(allErrors, err)
-	}
-
-	if len(allErrors) > 0 {
-		for _, err := range allErrors {
-			t.Error(err)
-		}
-		t.Fatalf("%d out of %d concurrent TCP connections failed", len(allErrors), numConnections)
-	}
 }
 
 // TestTCPDirectPodTargeting tests TCP routing directly to a pod (no service)
 func TestTCPDirectPodTargeting(t *testing.T) {
 	t.Log("TCP routing directly to tcp-echo-standalone pod on port 19003")
 
-	configPath := writeTestConfigWithTCP(t,
-		map[string]serviceConfig{
-			"nginx.test": {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "nginx",
-				Port:      80,
-			},
+	configPath := writeTestConfigWithTCP(t, map[int]tcpRouteConfig{
+		19003: {
+			Context:   getTestContext(),
+			Namespace: testNamespace,
+			Pod:       "tcp-echo-standalone",
+			Port:      9999,
 		},
-		map[int]tcpRouteConfig{
-			19003: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Pod:       "tcp-echo-standalone",
-				Port:      9999,
-			},
-		},
-	)
+	})
 
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
@@ -1153,30 +977,10 @@ func TestTCPDirectPodTargeting(t *testing.T) {
 func TestTCPMultipleRoutes(t *testing.T) {
 	t.Log("Testing two TCP routes: tcp-echo (19004) and tcp-echo-alt (19005)")
 
-	configPath := writeTestConfigWithTCP(t,
-		map[string]serviceConfig{
-			"nginx.test": {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "nginx",
-				Port:      80,
-			},
-		},
-		map[int]tcpRouteConfig{
-			19004: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "tcp-echo",
-				Port:      9999,
-			},
-			19005: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "tcp-echo-alt",
-				Port:      9998,
-			},
-		},
-	)
+	configPath := writeTestConfigWithTCP(t, map[int]tcpRouteConfig{
+		19004: tcpSvc("tcp-echo", 9999),
+		19005: tcpSvc("tcp-echo-alt", 9998),
+	})
 
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
@@ -1203,24 +1007,9 @@ func TestTCPMultipleRoutes(t *testing.T) {
 func TestTCPBidirectionalData(t *testing.T) {
 	t.Log("Testing TCP bidirectional transfer with 100/1000/10000 byte payloads")
 
-	configPath := writeTestConfigWithTCP(t,
-		map[string]serviceConfig{
-			"nginx.test": {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "nginx",
-				Port:      80,
-			},
-		},
-		map[int]tcpRouteConfig{
-			19006: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "tcp-echo",
-				Port:      9999,
-			},
-		},
-	)
+	configPath := writeTestConfigWithTCP(t, map[int]tcpRouteConfig{
+		19006: tcpSvc("tcp-echo", 9999),
+	})
 
 	cleanup := startOPF(t, configPath)
 	defer cleanup()
@@ -1245,13 +1034,8 @@ func TestTCPBidirectionalData(t *testing.T) {
 func TestJumpBasicConnection(t *testing.T) {
 	t.Log("Testing jump connection via bastion-jump service to tcp-target")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19100: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Service: "bastion-jump"},
-			Target:    tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19100: jumpRoute(config.ViaConfig{Service: "bastion-jump"}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1266,13 +1050,8 @@ func TestJumpBasicConnection(t *testing.T) {
 func TestJumpViaPod(t *testing.T) {
 	t.Log("Testing jump connection via bastion-standalone pod directly")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19101: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Pod: "bastion-standalone"},
-			Target:    tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19101: jumpRoute(config.ViaConfig{Pod: "bastion-standalone"}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1287,13 +1066,8 @@ func TestJumpViaPod(t *testing.T) {
 func TestJumpBidirectionalData(t *testing.T) {
 	t.Log("Testing bidirectional data (100/1000/5000 bytes) through jump host")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19102: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Service: "bastion-jump"},
-			Target:    tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19102: jumpRoute(config.ViaConfig{Service: "bastion-jump"}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1315,13 +1089,8 @@ func TestJumpBidirectionalData(t *testing.T) {
 func TestJumpMultipleConnections(t *testing.T) {
 	t.Log("Sending 5 sequential connections through bastion-jump")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19103: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Service: "bastion-jump"},
-			Target:    tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19103: jumpRoute(config.ViaConfig{Service: "bastion-jump"}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1340,19 +1109,9 @@ func TestJumpMultipleConnections(t *testing.T) {
 func TestJumpMultipleRoutes(t *testing.T) {
 	t.Log("Testing two jump routes: via service (19104) and via pod (19105)")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19104: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Service: "bastion-jump"},
-			Target:    tcpTarget,
-		},
-		19105: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Pod: "bastion-standalone"},
-			Target:    tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19104: jumpRoute(config.ViaConfig{Service: "bastion-jump"}),
+		19105: jumpRoute(config.ViaConfig{Pod: "bastion-standalone"}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1380,13 +1139,8 @@ func TestJumpMultipleRoutes(t *testing.T) {
 func TestJumpConcurrentConnections(t *testing.T) {
 	t.Log("Sending 10 concurrent connections through bastion-jump")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19106: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Service: "bastion-jump"},
-			Target:    tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19106: jumpRoute(config.ViaConfig{Service: "bastion-jump"}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1394,54 +1148,30 @@ func TestJumpConcurrentConnections(t *testing.T) {
 
 	numConnections := 10
 	var wg sync.WaitGroup
-	errors := make(chan error, numConnections)
 
 	for i := 0; i < numConnections; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			if err := echoRoundTrip(19106, fmt.Sprintf("Concurrent connection %d\n", i)); err != nil {
-				errors <- fmt.Errorf("connection %d: %w", i, err)
+				t.Errorf("connection %d: %v", i, err)
 			}
 		}()
 	}
 
 	wg.Wait()
-	close(errors)
-
-	var allErrors []error
-	for err := range errors {
-		allErrors = append(allErrors, err)
-	}
-
-	if len(allErrors) > 0 {
-		for _, err := range allErrors {
-			t.Error(err)
-		}
-		t.Fatalf("%d out of %d concurrent jump connections failed", len(allErrors), numConnections)
-	}
 }
 
 // TestJumpMixedWithTCPRoutes tests that jump routes work alongside direct TCP routes
 func TestJumpMixedWithTCPRoutes(t *testing.T) {
 	t.Log("Testing direct TCP (19107) and jump (19108) routes together")
 
-	configPath := writeTestConfigWithJump(t, nil,
+	configPath := writeTestConfigWithJump(t,
 		map[int]tcpRouteConfig{
-			19107: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Service:   "tcp-echo",
-				Port:      9999,
-			},
+			19107: tcpSvc("tcp-echo", 9999),
 		},
 		map[int]config.JumpRouteConfig{
-			19108: {
-				Context:   getTestContext(),
-				Namespace: "autotunnel-test",
-				Via:       config.ViaConfig{Service: "bastion-jump"},
-				Target:    tcpTarget,
-			},
+			19108: jumpRoute(config.ViaConfig{Service: "bastion-jump"}),
 		},
 	)
 
@@ -1473,16 +1203,11 @@ func TestJumpAutoCreatePod(t *testing.T) {
 
 	// Create config with auto-create enabled
 	// Using nicolaka/netshoot which has socat pre-installed
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19200: {
-			Context:   getTestContext(),
-			Namespace: testNamespace,
-			Via: config.ViaConfig{
-				Pod:    podName,
-				Create: &config.CreateConfig{Image: "alpine/socat:latest"},
-			},
-			Target: tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19200: jumpRoute(config.ViaConfig{
+			Pod:    podName,
+			Create: &config.CreateConfig{Image: "alpine/socat:latest"},
+		}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1535,16 +1260,11 @@ func TestJumpAutoCreatePodAlreadyExists(t *testing.T) {
 	}
 
 	// Create config with auto-create enabled (even though pod exists)
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19201: {
-			Context:   getTestContext(),
-			Namespace: testNamespace,
-			Via: config.ViaConfig{
-				Pod:    podName,
-				Create: &config.CreateConfig{Image: "alpine:3.19"}, // Different image - should NOT be used
-			},
-			Target: tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19201: jumpRoute(config.ViaConfig{
+			Pod:    podName,
+			Create: &config.CreateConfig{Image: "alpine:3.19"}, // Different image - should NOT be used
+		}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1570,13 +1290,8 @@ func TestJumpAutoCreatePodAlreadyExists(t *testing.T) {
 func TestJumpMultiContainerPod(t *testing.T) {
 	t.Log("Testing container selection in multi-container-bastion (socat container)")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19300: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Pod: "multi-container-bastion", Container: "socat"}, // Specify the socat container (not main)
-			Target:    tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19300: jumpRoute(config.ViaConfig{Pod: "multi-container-bastion", Container: "socat"}), // Specify the socat container (not main)
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1597,16 +1312,11 @@ func TestJumpAutoCreatePodCustomCommand(t *testing.T) {
 	deletePod(t, podName)
 
 	// Create config with auto-create enabled and custom command
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19301: {
-			Context:   getTestContext(),
-			Namespace: testNamespace,
-			Via: config.ViaConfig{
-				Pod:    podName,
-				Create: &config.CreateConfig{Image: "alpine/socat:latest", Command: []string{"tail", "-f", "/dev/null"}}, // Custom command instead of default sleep
-			},
-			Target: tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19301: jumpRoute(config.ViaConfig{
+			Pod:    podName,
+			Create: &config.CreateConfig{Image: "alpine/socat:latest", Command: []string{"tail", "-f", "/dev/null"}}, // Custom command instead of default sleep
+		}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1633,13 +1343,8 @@ func TestJumpAutoCreatePodCustomCommand(t *testing.T) {
 func TestJumpNetcatFallback(t *testing.T) {
 	t.Log("Testing nc fallback via nc-only-bastion (busybox without socat)")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19302: {
-			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
-			Via:       config.ViaConfig{Pod: "nc-only-bastion"}, // Busybox pod with nc but no socat
-			Target:    tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19302: jumpRoute(config.ViaConfig{Pod: "nc-only-bastion"}), // Busybox pod with nc but no socat
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1656,10 +1361,10 @@ func TestJumpNetcatFallback(t *testing.T) {
 func TestJumpTargetUnreachable(t *testing.T) {
 	t.Log("Testing error handling when jump target DNS fails")
 
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
 		19303: {
 			Context:   getTestContext(),
-			Namespace: "autotunnel-test",
+			Namespace: testNamespace,
 			Via:       config.ViaConfig{Service: "bastion-jump"},
 			Target:    config.TargetConfig{Host: "nonexistent.invalid.local", Port: 3306}, // This DNS lookup will fail
 		},
@@ -1716,16 +1421,11 @@ func TestJumpPodReadyTimeout(t *testing.T) {
 	deletePod(t, podName)
 
 	// Create config with auto-create but invalid image that will never start
-	configPath := writeTestConfigWithJump(t, nil, nil, map[int]config.JumpRouteConfig{
-		19304: {
-			Context:   getTestContext(),
-			Namespace: testNamespace,
-			Via: config.ViaConfig{
-				Pod:    podName,
-				Create: &config.CreateConfig{Image: "invalid-registry.example.com/nonexistent:v999", Timeout: podReadyTimeout}, // Image that won't exist
-			},
-			Target: tcpTarget,
-		},
+	configPath := writeTestConfigWithJump(t, nil, map[int]config.JumpRouteConfig{
+		19304: jumpRoute(config.ViaConfig{
+			Pod:    podName,
+			Create: &config.CreateConfig{Image: "invalid-registry.example.com/nonexistent:v999", Timeout: podReadyTimeout}, // Image that won't exist
+		}),
 	})
 
 	cleanup := startOPF(t, configPath)
@@ -1778,7 +1478,7 @@ func TestConfigHotReload(t *testing.T) {
 	t.Log("Testing config hot-reload: adding nginx2.localhost route dynamically")
 
 	// Use nginx service for both routes (just different hostnames) to ensure backend works
-	nginx := serviceConfig{Context: getTestContext(), Namespace: testNamespace, Service: "nginx", Port: 80}
+	nginx := svc("nginx", 80)
 	cfg := testConfig(map[string]serviceConfig{"nginx.localhost": nginx}, nil, nil)
 	cfg.AutoReloadConfig = new(true)
 	configPath := filepath.Join(t.TempDir(), "autotunnel.yaml")
